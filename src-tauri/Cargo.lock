@@ -5898,7 +5898,7 @@ dependencies = [
 
 [[package]]
 name = "telly"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "alass-core",
  "anyhow",

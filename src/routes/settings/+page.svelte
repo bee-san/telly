@@ -545,7 +545,7 @@
 
   /** OpenRouter's models for making subtitles, and who each one's are marked as made by. The first is used until one is picked. */
   const ROUTER_MODELS = [
-    ["microsoft/mai-transcribe-2", "MAI-Transcribe 2", "MAI-Transcribe"],
+    ["microsoft/mai-transcribe-2.5", "MAI-Transcribe 2.5", "MAI-Transcribe"],
     ["elevenlabs/scribe-v2", "ElevenLabs Scribe v2", "ElevenLabs"],
     ["openai/whisper-large-v3", "Whisper large v3", "Whisper"],
   ];

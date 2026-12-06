@@ -198,6 +198,11 @@ UPDATE episodes SET number = 1
 -- What TMDB has a show AniList doesn't know as (a Japanese drama or film):
 -- \"tv:55925\" or \"movie:505192\", as Jimaku writes it (tmdb.rs).
 ALTER TABLE shows ADD COLUMN tmdb_id TEXT;
+", "
+-- MAI-Transcribe 2.5 took MAI-Transcribe 2's place in Settings: where 2 was
+-- picked there, 2.5 makes the subtitles now.
+UPDATE settings SET value = '\"microsoft/mai-transcribe-2.5\"'
+ WHERE key = 'openrouter.model' AND value = '\"microsoft/mai-transcribe-2\"';
 "];
 
 /// How many migrations this Telly has: a library of a higher version is from a newer Telly.
@@ -1633,6 +1638,26 @@ mod tests {
         let numbers: Vec<i64> = (1..=3).map(|show| db.episodes(show).unwrap()[0].number).collect();
         assert_eq!(numbers, [1, 3, 5]);
         drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mai_transcribe_2_picked_in_settings_becomes_2_5() {
+        let dir = std::env::temp_dir().join(format!("telly-mai-transcribe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("telly.sqlite");
+        let before = MIGRATIONS.iter().position(|m| m.contains("MAI-Transcribe 2.5 took")).unwrap();
+        for (picked, now) in [("microsoft/mai-transcribe-2", "microsoft/mai-transcribe-2.5"), ("elevenlabs/scribe-v2", "elevenlabs/scribe-v2")] {
+            let old = open_migrated(&path, &MIGRATIONS[..before]).unwrap();
+            // As Settings stores it.
+            old.execute("INSERT INTO settings (key, value) VALUES ('openrouter.model', ?1)", [Value::from(picked).to_string()]).unwrap();
+            drop(old);
+            let db = Db::open(&path).unwrap();
+            assert_eq!(db.setting_str("openrouter.model"), now);
+            drop(db);
+            std::fs::remove_file(&path).unwrap();
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

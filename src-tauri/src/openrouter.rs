@@ -11,8 +11,8 @@
 //!   →  {"text": "…", "segments": [{"start", "end", "text"}], "words": [{"word", "start", "end"}]}
 //!
 //! Which of `segments` and `words` come back depends on the model's provider.
-//! WAV is the audio all three models take: MAI-Transcribe 2 refuses FLAC
-//! (502), and Whisper large v3 heard nothing in it.
+//! WAV is the audio all three models take: MAI-Transcribe 2, the model before
+//! 2.5, refused FLAC (502), and Whisper large v3 heard nothing in it.
 //! Providers give a request 60 seconds, so an episode goes in pieces.
 //!
 //!   POST /api/v1/chat/completions
@@ -32,7 +32,7 @@ use std::time::Duration;
 
 const API: &str = "https://openrouter.ai/api/v1";
 /// The model used until Settings picks one.
-const MODEL: &str = "microsoft/mai-transcribe-2";
+const MODEL: &str = "microsoft/mai-transcribe-2.5";
 /// The model that answers Explain and Previously on when Claude Code isn't on this computer.
 pub const CHAT_MODEL: &str = "openai/gpt-oss-120b";
 /// About how long a piece of an episode is, in seconds.

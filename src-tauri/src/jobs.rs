@@ -815,6 +815,7 @@ fn catch_up_worker(backend: &Backend) {
         let Some(ffmpeg) = backend.tools().ffmpeg else { continue };
         if !remembered {
             remember_without_english(backend);
+            time_kept_beside(backend);
             remembered = true;
         }
         while let Some((show, episode, _)) = pick(backend, "catch up") {
@@ -853,6 +854,11 @@ fn catch_up_worker(backend: &Backend) {
                 if from_rip || english {
                     if let Ok(tracks) = media::read_rip(&ffmpeg, rip, &probe, from_rip.then_some(sheet.as_path())) {
                         keep_translation(backend, episode.id, &probe, &tracks);
+                        if english {
+                            if let Ok(Some(episode)) = backend.db.episode(episode.id) {
+                                time_beside(backend, &episode);
+                            }
+                        }
                     }
                 }
             }
@@ -1950,21 +1956,105 @@ const AS_IT_IS: &str = "as it is";
 const BY_HAND: &str = "chosen by hand";
 
 /// Uses a Japanese subtitle file beside the rip as it is: the first of `own`
-/// (see `beside`). Nothing of the rip is read, and no sync moves the file: you
-/// put it there. The others stay on the episode's page to switch to.
+/// (see `beside`). Nothing of the rip is read, and the file is moved only when
+/// it's plainly out of time (see `keep_beside_file`): you put it there. The
+/// others stay on the episode's page to switch to.
 fn keep_beside(backend: &Backend, episode: &Episode, own: &[jimaku::Local]) -> Result<()> {
     keep_beside_file(backend, episode, &own[0], own)
 }
 
-/// Uses `file`, one of the Japanese subtitle files beside the rip (`own`), as it is.
+/// Uses `file`, one of the Japanese subtitle files beside the rip (`own`), as
+/// it is, unless the rip's English lines, once kept, say it's plainly out of
+/// time with the rip: then its lines are moved where those say (see `retimed`).
 fn keep_beside_file(backend: &Backend, episode: &Episode, file: &jimaku::Local, own: &[jimaku::Local]) -> Result<()> {
-    write_lines(backend, episode.id, &japanese_lines(&file.path, &file.name)?)?;
-    let tried: Vec<Tried> = own.iter().map(|f| Tried { name: f.name.clone(), path: f.path.to_string_lossy().into_owned(), score: 0.0, offset_ms: 0, error: String::new(), beside: true }).collect();
+    let lines = japanese_lines(&file.path, &file.name)?;
+    let mut tried: Vec<Tried> = own.iter().map(|f| Tried { name: f.name.clone(), path: f.path.to_string_lossy().into_owned(), score: 0.0, offset_ms: 0, error: String::new(), beside: true }).collect();
+    if let Some(timing) = english_timing(backend, episode) {
+        if let Some(synced) = retimed(&lines, &timing) {
+            if let Some(t) = tried.iter_mut().find(|t| t.path == file.path.to_string_lossy()) {
+                (t.score, t.offset_ms, t.beside) = (synced.score, synced.offset_ms, false);
+            }
+            crate::util::write_whole(&tried_path(backend, episode.id), serde_json::to_vec(&tried)?)?;
+            write_lines(backend, episode.id, &synced.lines)?;
+            let detail = format!("{} · matched to {} · your file beside the rip", describe(&synced), timing.against);
+            backend.db.set_subs(episode.id, "synced", &detail, &file.name, Some(synced.score), Some(synced.offset_ms))?;
+            backend.jobs.words.lock().unwrap_or_else(|e| e.into_inner()).push_back(episode.id);
+            backend.jobs.poke();
+            return Ok(());
+        }
+    }
+    write_lines(backend, episode.id, &lines)?;
     crate::util::write_whole(&tried_path(backend, episode.id), serde_json::to_vec(&tried)?)?;
     backend.db.set_subs(episode.id, "synced", &format!("beside the rip · {AS_IT_IS}"), &file.name, None, Some(0))?;
     backend.jobs.words.lock().unwrap_or_else(|e| e.into_inner()).push_back(episode.id);
     backend.jobs.poke();
     Ok(())
+}
+
+/// How far a file beside the rip must be out before it's moved: you put it
+/// there, and English subtitles can start their lines a little apart from
+/// Japanese ones made for the same video.
+const BESIDE_OUT_MS: i64 = 1000;
+
+/// `lines`, a file beside the rip, synced to `timing` when it's plainly out
+/// of time with it and the sync is sure where its lines go: a second or more
+/// out, at another speed, or cut where a broadcast's ads were. None when it's
+/// in time as it is, or no sync is sure. Pieces are tried even when one
+/// shift fits well: with half its lines in place, a file timed to a broadcast
+/// can.
+fn retimed(lines: &[Line], timing: &Timing) -> Option<sync::Synced> {
+    let one = sync_to(lines, timing);
+    if in_sync(&one) {
+        return None;
+    }
+    let synced = match sync_to_in_pieces(lines, one.ratio, timing) {
+        Some(cut) if cut.score >= one.score => cut,
+        _ => one,
+    };
+    let out = synced.cut || (synced.ratio - 1.0).abs() > 1e-6 || synced.offset_ms.abs() >= BESIDE_OUT_MS;
+    (synced.score >= GOOD_SYNC && out).then_some(synced)
+}
+
+/// The rip's English lines as kept for the player (`keep_translation`), as
+/// the timing a file is matched to. None until they're kept, or when they're
+/// too few to go by (as `media::dialogue_track` has it).
+fn english_timing(backend: &Backend, episode: &Episode) -> Option<Timing> {
+    let lines: Vec<Line> = serde_json::from_slice(&std::fs::read(translation_path(backend, episode.id)).ok()?).ok()?;
+    if lines.len() < 60 {
+        return None;
+    }
+    let mut spans: Vec<(f64, f64)> = lines.iter().filter(|l| !l.sign).map(|l| (l.start, l.end)).collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let end = spans.iter().map(|s| s.1).fold(0.0, f64::max);
+    Some(Timing { spans, length: episode.duration.max(end), against: "the rip’s English subtitles".into(), lead: 0.0, calibration: sync::Calibration::CLEAN })
+}
+
+/// Times, once, the files beside rips used as they are whose rips' English
+/// lines were kept before Telly timed such files (see `time_beside`): a third
+/// of a second an episode.
+fn time_kept_beside(backend: &Backend) {
+    if backend.db.setting_i64("subs.beside_timed", 0) >= 1 {
+        return;
+    }
+    for episode in backend.db.all_episodes().unwrap_or_default() {
+        time_beside(backend, &episode);
+    }
+    let _ = backend.db.set_setting("subs.beside_timed", &serde_json::json!(1));
+}
+
+/// Times an episode's file beside the rip, used as it is, now that the rip's
+/// English lines are kept (see `keep_beside_file`). A file in time is left
+/// as it is, its words not worked out again.
+fn time_beside(backend: &Backend, episode: &Episode) {
+    if episode.subs_state != "synced" || episode.subs_detail != format!("beside the rip · {AS_IT_IS}") {
+        return;
+    }
+    let own = beside(episode);
+    let Some(file) = own.iter().find(|f| f.name == episode.subs_file) else { return };
+    let out = japanese_lines(&file.path, &file.name).ok().zip(english_timing(backend, episode)).is_some_and(|(lines, timing)| retimed(&lines, &timing).is_some());
+    if out {
+        let _ = keep_beside_file(backend, episode, file, &own);
+    }
 }
 
 /// Works out the words of episodes given a file from beside their rip
@@ -2597,8 +2687,8 @@ fn describe(s: &sync::Synced) -> String {
 }
 
 /// Uses a subtitle file you picked (or one Telly tried before) for an episode.
-/// One of the Japanese files beside the rip is used as it is, as the first
-/// of them was: nothing of the rip is read, and no sync moves it.
+/// One of the Japanese files beside the rip is used as the first of them
+/// was: nothing of the rip is read (see `keep_beside_file`).
 pub fn use_file(backend: &Backend, episode: &Episode, path: &Path, name: &str) -> Result<()> {
     let own = beside(episode);
     if let Some(file) = own.iter().find(|f| f.path == path) {
@@ -3278,6 +3368,69 @@ mod tests {
         let tried = read_tried(&backend, ids[0]);
         assert_eq!(tried.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Show - 01.ja.srt", "Show - 01.srt"]);
         assert!(tried.iter().all(|t| t.beside));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_beside_the_rip_timed_to_a_broadcast_is_moved_once_the_rip_s_english_lines_are_kept() {
+        let dir = std::env::temp_dir().join(format!("telly-own-timed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rips = dir.join("rips");
+        std::fs::create_dir_all(&rips).unwrap();
+        // Where the rip's lines are, as its English subtitles have them.
+        let mut seed = 7u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut spans = Vec::new();
+        let mut t = 5.0;
+        while t < 1320.0 {
+            let len = 0.8 + unit() * 2.7;
+            spans.push((t, t + len));
+            t += len + 0.3 + unit() * 4.0;
+            // The talk pauses where the broadcast had its ads.
+            if (660.0..680.0).contains(&t) {
+                t = 680.0;
+            }
+        }
+        let srt = |late: &dyn Fn(f64) -> f64| -> String {
+            let ts = |x: f64| format!("{:02}:{:02}:{:02},{:03}", (x / 3600.0) as u64, (x % 3600.0 / 60.0) as u64, (x % 60.0) as u64, ((x * 1000.0).round() as u64) % 1000);
+            spans.iter().enumerate().map(|(i, &(s, e))| format!("{}\n{} --> {}\nそこは魔法の世界。\n\n", i + 1, ts(s + late(s)), ts(e + late(s)))).collect()
+        };
+        // Episode 1's file was timed to a broadcast: 100 s of ads before it, 90 more halfway.
+        std::fs::write(rips.join("Show - 01.ja.srt"), srt(&|s| if s < 670.0 { 100.0 } else { 190.0 })).unwrap();
+        // Episode 2's is in time, its lines starting 0.3 s after the English ones.
+        std::fs::write(rips.join("Show - 02.ja.srt"), srt(&|_| 0.3)).unwrap();
+        let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
+        let episodes = (1..=2).map(|number| crate::db::NewEpisode { number, path: rips.join(format!("Show - 0{number}.mkv")).to_string_lossy().into_owned(), size: 1, duration: 1400.0 }).collect();
+        let show = backend.db.add_show(&crate::db::NewShow { folder: rips.to_string_lossy().into_owned(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        let ids: Vec<i64> = backend.db.episodes(show).unwrap().iter().map(|e| e.id).collect();
+        // Before the rips' English lines are kept, the files are used as they are.
+        keep_own_files(&backend);
+        let told = |id: i64| backend.db.episode(id).unwrap().unwrap();
+        assert_eq!(told(ids[0]).subs_detail, "beside the rip · as it is");
+        assert!((read_lines(&backend, ids[0])[0].start - (spans[0].0 + 100.0)).abs() < 1e-9);
+        // Once they're kept, the broadcast's file is put where the rip's lines are.
+        let english: Vec<Line> = spans.iter().map(|&(start, end)| Line { start, end, text: "It's a world of magic.".into(), ruby: Vec::new(), speaker: String::new(), sign: false }).collect();
+        for id in &ids {
+            std::fs::write(translation_path(&backend, *id), serde_json::to_vec(&english).unwrap()).unwrap();
+            time_beside(&backend, &told(*id));
+        }
+        let moved = told(ids[0]);
+        assert_eq!(moved.subs_file, "Show - 01.ja.srt");
+        assert!(moved.subs_detail.ends_with("matched to the rip’s English subtitles · your file beside the rip"), "{}", moved.subs_detail);
+        assert!(moved.subs_score.unwrap() >= GOOD_SYNC);
+        // Each line lands where the rip has it.
+        let mut starts: Vec<f64> = read_lines(&backend, ids[0]).iter().map(|l| l.start).collect();
+        starts.sort_by(|a, b| a.total_cmp(b));
+        let out = spans.iter().filter(|&&(s, _)| !starts.iter().any(|t| (t - s).abs() < 0.3)).count();
+        assert_eq!(out, 0, "of {} lines", spans.len());
+        assert!(read_tried(&backend, ids[0]).iter().all(|t| !t.beside));
+        // The file in time stays as it is.
+        assert_eq!(told(ids[1]).subs_detail, "beside the rip · as it is");
+        assert!((read_lines(&backend, ids[1])[0].start - (spans[0].0 + 0.3)).abs() < 1e-9);
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }

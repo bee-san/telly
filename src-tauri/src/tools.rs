@@ -1,5 +1,5 @@
 //! The programs Telly drives: ffmpeg and ffprobe (probing, converting, cutting
-//! clips, reading audio for sync) and, when it's there, whisper.cpp.
+//! clips, reading audio for sync), and Kanaria's model once it's downloaded.
 //!
 //! Telly doesn't ship ffmpeg. It uses the one you chose in Settings, else one
 //! in Telly's own tools folder, else one on PATH, else the copy another
@@ -20,8 +20,8 @@ pub struct Tools {
     pub encoder: String,
     /// It can make animated AVIF and Opus for cards.
     pub can_clip: bool,
-    pub whisper: Option<PathBuf>,
-    pub whisper_model: Option<PathBuf>,
+    /// Kanaria's folder in the models folder, once its files are all there.
+    pub kanaria: Option<PathBuf>,
 }
 
 fn env_dir(name: &str) -> Option<PathBuf> {
@@ -59,36 +59,6 @@ fn ffmpeg_candidates(tools_dir: &Path, custom: &str) -> Vec<PathBuf> {
     out
 }
 
-fn whisper_candidates(tools_dir: &Path) -> Vec<PathBuf> {
-    let mut out = vec![tools_dir.join("whisper").join(exe("whisper-cli"))];
-    if let Some(local) = env_dir("LOCALAPPDATA") {
-        out.push(local.join("Tidepool").join("whisper").join("Release").join(exe("whisper-cli")));
-    }
-    out
-}
-
-/// The whisper.cpp model in Telly's models folder that Settings picked
-/// (`chosen`, a file name), if it's been downloaded. With none picked, any
-/// multilingual one there (English-only ".en" models can't hear Japanese).
-fn whisper_model(models_dir: &Path, chosen: &str) -> Option<PathBuf> {
-    if !chosen.is_empty() {
-        let path = models_dir.join(chosen);
-        return path.is_file().then_some(path);
-    }
-    let mut found: Vec<PathBuf> = std::fs::read_dir(models_dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            name.starts_with("ggml-") && name.ends_with(".bin") && !name.contains(".en")
-        })
-        .collect();
-    // Bigger models hear better; prefer them.
-    found.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)));
-    found.into_iter().next()
-}
-
 /// Whether ffmpeg can encode a moment of video with `encoder` (a GPU encoder
 /// is listed even when there's no such GPU).
 fn encoder_works(ffmpeg: &Path, encoder: &str) -> bool {
@@ -108,15 +78,15 @@ fn encoders(ffmpeg: &Path) -> String {
         .unwrap_or_default()
 }
 
-pub fn find(tools_dir: &Path, models_dir: &Path, custom_ffmpeg: &str, whisper_model_file: &str) -> Tools {
-    let mut tools = find_files(tools_dir, models_dir, custom_ffmpeg, whisper_model_file);
+pub fn find(tools_dir: &Path, models_dir: &Path, custom_ffmpeg: &str) -> Tools {
+    let mut tools = find_files(tools_dir, models_dir, custom_ffmpeg);
     ask_ffmpeg(&mut tools);
     tools
 }
 
 /// Where the tools are, without asking ffmpeg what it can do (that runs it
 /// several times, a few seconds in all): enough for Telly to open with.
-pub fn find_files(tools_dir: &Path, models_dir: &Path, custom_ffmpeg: &str, whisper_model_file: &str) -> Tools {
+pub fn find_files(tools_dir: &Path, models_dir: &Path, custom_ffmpeg: &str) -> Tools {
     let mut tools = Tools::default();
     for candidate in ffmpeg_candidates(tools_dir, custom_ffmpeg) {
         let probe = candidate.with_file_name(exe("ffprobe"));
@@ -126,8 +96,7 @@ pub fn find_files(tools_dir: &Path, models_dir: &Path, custom_ffmpeg: &str, whis
             break;
         }
     }
-    tools.whisper = whisper_candidates(tools_dir).into_iter().find(|p| p.is_file());
-    tools.whisper_model = whisper_model(models_dir, whisper_model_file);
+    tools.kanaria = crate::kanaria::find(models_dir);
     tools
 }
 

@@ -225,7 +225,7 @@ export interface Episode {
   position: number;
   watchedAt: number | null;
   lastPlayedAt: number | null;
-  subsState: "pending" | "working" | "synced" | "check" | "none" | "nokey" | "failed" | "manual" | "whisper";
+  subsState: "pending" | "working" | "synced" | "check" | "none" | "nokey" | "failed" | "manual" | "listen";
   subsDetail: string;
   subsFile: string;
   subsScore: number | null;
@@ -288,11 +288,11 @@ export interface ShowView {
   /** First completion and full rewatches, newest first, in Unix milliseconds. */
   completion: { finishedAt: number | null; rewatches: number[] };
   /**
-   * Whether subtitles can be made (by a model on OpenRouter, or whisper.cpp
-   * here with a model), whether whisper.cpp only lacks its model, and who
-   * makes them: "MAI-Transcribe", "ElevenLabs" or "Whisper".
+   * Whether subtitles can be made (by a model on OpenRouter, or Kanaria
+   * here), whether Kanaria is still to be downloaded for it, and who makes
+   * them: "MAI-Transcribe", "ElevenLabs", "Whisper" (on OpenRouter) or "Kanaria".
    */
-  whisper: { ready: boolean; needsModel: boolean; maker: string };
+  making: { ready: boolean; needsModel: boolean; maker: string };
   /** Why episodes have no share of known words ("" when they do, or it's being worked out). */
   wordsError: string;
   /** Its rips that aren't where Telly has them, for Find its folder… (null when they all are). */
@@ -833,8 +833,8 @@ export interface Tools {
   version: string;
   encoder: string;
   canClip: boolean;
-  whisper: string | null;
-  whisperModel: string | null;
+  /** Kanaria's folder, once it's downloaded. */
+  kanaria: string | null;
 }
 
 export interface Status {

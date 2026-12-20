@@ -23,3 +23,6 @@ vite.config.ts.timestamp-*
 
 # Hoshidicts' source, got by scripts/prepare-hoshidicts.mjs
 /src-tauri/vendor/
+
+# sherpa-onnx's DLLs for the installer, got by release.yml
+/src-tauri/sherpa-onnx/

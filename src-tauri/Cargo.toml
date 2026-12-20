@@ -48,6 +48,10 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 # FireRedVAD runs on ONNX Runtime, which has no Android build; the phone never syncs subtitles.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 firered-vad = "0.1.0"
+# Kanaria (kanaria.rs). Linked to sherpa-onnx's DLLs, as its static build carries an ONNX Runtime
+# of its own that clashes with FireRedVAD's. The build downloads them and puts them beside the exe;
+# the installer ships them (release.yml).
+sherpa-onnx = { version = "2.0.4", default-features = false, features = ["shared"] }
 
 # A second Telly hands over to the first; Android keeps one by itself.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]

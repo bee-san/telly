@@ -234,27 +234,27 @@
 
   const missing = $derived((view?.episodes ?? []).filter((e) => ["none", "nokey", "failed"].includes(e.subsState)).length);
 
-  /** Who makes subtitles Jimaku doesn't have: "MAI-Transcribe", "ElevenLabs" or "Whisper". */
-  const maker = $derived(view?.whisper.maker ?? "Whisper");
+  /** Who makes subtitles Jimaku doesn't have: "MAI-Transcribe", "ElevenLabs", "Whisper" (all three on OpenRouter) or "Kanaria". */
+  const maker = $derived(view?.making.maker ?? "Kanaria");
 
-  async function whisperAll() {
+  async function makeAll() {
     if (!card) return;
     try {
-      const r = await call<{ queued: number }>("whisperSubs", { show: card.id });
-      toast({ key: "whisper", state: "info", title: `${maker} will make subtitles for ${plural(r.queued, "episode")}`, text: "One at a time, a few minutes each. They’re marked as machine-made." });
+      const r = await call<{ queued: number }>("makeSubs", { show: card.id });
+      toast({ key: "making", state: "info", title: `${maker} will make subtitles for ${plural(r.queued, "episode")}`, text: "One at a time, a few minutes each. They’re marked as machine-made." });
     } catch (e) {
-      toast({ key: "whisper", state: "failed", title: `${maker} can’t make subtitles`, text: errorText(e) });
+      toast({ key: "making", state: "failed", title: `${maker} can’t make subtitles`, text: errorText(e) });
     }
     load();
   }
 
-  async function getModel() {
+  async function getKanaria() {
     try {
-      await call("getWhisperModel");
+      await call("getKanaria");
       // The title bar takes over from here, so this goes after a few seconds.
-      toast({ key: "whispermodel", state: "working", title: "Getting Whisper’s Japanese model", text: "The title bar shows how it’s going." }, 6000);
+      toast({ key: "kanaria", state: "working", title: "Getting Kanaria", text: "The title bar shows how it’s going." }, 6000);
     } catch (e) {
-      toast({ key: "whispermodel", state: "failed", title: "Couldn’t get Whisper’s model", text: errorText(e) });
+      toast({ key: "kanaria", state: "failed", title: "Couldn’t get Kanaria", text: errorText(e) });
     }
   }
 
@@ -458,10 +458,10 @@
         {:else}
           <span class="sp-ico warn"><Icon name="subs" /></span>
           <span class="sp-card-text"><b>Subtitles</b><small>For {card.subsFound} of {plural(card.episodes, "episode")}</small></span>
-          {#if missing > 0 && view?.whisper.ready}
-            <button type="button" class="btn small quiet" onclick={whisperAll} title="For the {missing} episodes without subtitles; marked as machine-made">Make with {maker}</button>
-          {:else if missing > 0 && view?.whisper.needsModel}
-            <button type="button" class="btn small quiet" onclick={getModel} title="So Whisper can make subtitles Jimaku doesn’t have">Get Whisper’s model</button>
+          {#if missing > 0 && view?.making.ready}
+            <button type="button" class="btn small quiet" onclick={makeAll} title="For the {missing} episodes without subtitles; marked as machine-made">Make with {maker}</button>
+          {:else if missing > 0 && view?.making.needsModel}
+            <button type="button" class="btn small quiet" onclick={getKanaria} title="So Kanaria can make subtitles Jimaku doesn’t have, on this computer (287 MB, once)">Get Kanaria</button>
           {/if}
         {/if}
       </div>
@@ -518,8 +518,8 @@
     <button type="button" role="menuitem" onclick={() => act(() => call("markWatched", { id: ep.id, watched: !ep.watched }))}>{ep.watched ? "Mark as unwatched" : "Mark as watched"}</button>
     <button type="button" role="menuitem" onclick={() => chooseSubtitle(ep)}>Use a subtitle file…</button>
     <button type="button" role="menuitem" onclick={() => act(() => call("retrySubs", { id: ep.id }))}>Find subtitles again</button>
-    {#if view?.whisper.ready}
-      <button type="button" role="menuitem" onclick={() => act(() => call("whisperSubs", { id: ep.id }))}>Make subtitles with {maker}</button>
+    {#if view?.making.ready}
+      <button type="button" role="menuitem" onclick={() => act(() => call("makeSubs", { id: ep.id }))}>Make subtitles with {maker}</button>
     {/if}
     {#if ep.mediaState === "failed" || ep.mediaState === "ready"}
       <button type="button" role="menuitem" onclick={() => act(() => call("retryMedia", { id: ep.id }))}>{ep.mediaState === "failed" ? "Try converting again" : "Convert again"}</button>

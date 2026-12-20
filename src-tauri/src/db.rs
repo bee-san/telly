@@ -203,6 +203,11 @@ ALTER TABLE shows ADD COLUMN tmdb_id TEXT;
 -- picked there, 2.5 makes the subtitles now.
 UPDATE settings SET value = '\"microsoft/mai-transcribe-2.5\"'
  WHERE key = 'openrouter.model' AND value = '\"microsoft/mai-transcribe-2\"';
+", "
+-- Kanaria took whisper.cpp's place: episodes waiting for subtitles to be made
+-- wait under a name of their own (listen), and whisper.cpp's model setting goes.
+UPDATE episodes SET subs_state = 'listen' WHERE subs_state = 'whisper';
+DELETE FROM settings WHERE key = 'whisper.model';
 "];
 
 /// How many migrations this Telly has: a library of a higher version is from a newer Telly.
@@ -466,11 +471,11 @@ impl Db {
         // The Library, the workers' choice of work and every page ask the same
         // few queries again and again: each is parsed once.
         conn.set_prepared_statement_cache_capacity(64);
-        // Work cut short when Telly last closed starts again: subtitles Whisper
-        // was making (see claim_whisper) wait for Whisper again.
+        // Work cut short when Telly last closed starts again: subtitles being
+        // made (see claim_listening) wait to be made again.
         conn.execute_batch(
             "UPDATE episodes SET media_state = 'pending', media_progress = 0 WHERE media_state = 'working';
-             UPDATE episodes SET subs_state = 'whisper', subs_detail = '' WHERE subs_state = 'working' AND subs_detail LIKE '% is listening';
+             UPDATE episodes SET subs_state = 'listen', subs_detail = '' WHERE subs_state = 'working' AND subs_detail LIKE '% is listening';
              UPDATE episodes SET subs_state = 'pending' WHERE subs_state = 'working';",
         )?;
         Ok(Self { conn: Mutex::new(conn) })
@@ -850,25 +855,25 @@ impl Db {
         Ok(n == 1)
     }
 
-    /// Starts making subtitles for an episode queued for it ("whisper"), with
+    /// Starts making subtitles for an episode queued for it ("listen"), with
     /// `detail` saying who is listening; false if it isn't queued.
-    pub fn claim_whisper(&self, id: i64, detail: &str) -> Result<bool> {
+    pub fn claim_listening(&self, id: i64, detail: &str) -> Result<bool> {
         let n = self.conn()?.execute(
-            "UPDATE episodes SET subs_state = 'working', subs_detail = ?2 WHERE id = ?1 AND subs_state = 'whisper'",
+            "UPDATE episodes SET subs_state = 'working', subs_detail = ?2 WHERE id = ?1 AND subs_state = 'listen'",
             params![id, detail],
         )?;
         Ok(n == 1)
     }
 
-    /// Queues Whisper for an episode, or for every episode of a show without subtitles.
-    pub fn queue_whisper(&self, show_id: Option<i64>, episode_id: Option<i64>) -> Result<usize> {
+    /// Queues an episode to have subtitles made for it, or every episode of a show without subtitles.
+    pub fn queue_listening(&self, show_id: Option<i64>, episode_id: Option<i64>) -> Result<usize> {
         Ok(match episode_id {
             Some(id) => self.conn()?.execute(
-                "UPDATE episodes SET subs_state = 'whisper', subs_detail = '' WHERE id = ?1 AND subs_state != 'working'",
+                "UPDATE episodes SET subs_state = 'listen', subs_detail = '' WHERE id = ?1 AND subs_state != 'working'",
                 params![id],
             )?,
             None => self.conn()?.execute(
-                "UPDATE episodes SET subs_state = 'whisper', subs_detail = ''
+                "UPDATE episodes SET subs_state = 'listen', subs_detail = ''
                  WHERE subs_state IN ('none', 'nokey', 'failed') AND (?1 IS NULL OR show_id = ?1)",
                 params![show_id],
             )?,
@@ -929,11 +934,11 @@ impl Db {
         Ok(())
     }
 
-    /// Whisper couldn't listen to an episode it took now (OpenRouter is busy):
-    /// it waits for Whisper again, unless you picked a file for it meanwhile.
+    /// An episode taken to have subtitles made couldn't be listened to now
+    /// (OpenRouter is busy): it waits again, unless you picked a file for it meanwhile.
     pub fn listen_later(&self, id: i64, detail: &str) -> Result<()> {
         self.conn()?.execute(
-            "UPDATE episodes SET subs_state = 'whisper', subs_detail = ?2 WHERE id = ?1 AND subs_state = 'working'",
+            "UPDATE episodes SET subs_state = 'listen', subs_detail = ?2 WHERE id = ?1 AND subs_state = 'working'",
             params![id, detail],
         )?;
         Ok(())
@@ -950,7 +955,7 @@ impl Db {
     /// Queues subtitles again for every episode of a show in one of `states`.
     /// Sends back to waiting the episodes (of `show_id`, or all) a subtitle
     /// worker is finding subtitles for now, and returns them: what that worker
-    /// finds is let go, as it can only keep it while they're its own. Whisper's aren't.
+    /// finds is let go, as it can only keep it while they're its own. Episodes being listened to aren't.
     pub fn requeue_working_subs(&self, show_id: Option<i64>) -> Result<Vec<i64>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare_cached(
@@ -1530,24 +1535,24 @@ mod tests {
     }
 
     #[test]
-    fn subtitles_whisper_was_making_when_telly_closed_wait_for_whisper_again() {
-        let (db, dir) = temp_db("whisper-closed");
+    fn subtitles_being_made_when_telly_closed_wait_to_be_made_again() {
+        let (db, dir) = temp_db("listening-closed");
         let episode = |number| NewEpisode { number, path: format!("{number}.mkv"), size: 1, duration: 1400.0 };
         let show = db.add_show(&NewShow { folder: "Series".into(), episodes: vec![episode(1), episode(2)], ..Default::default() }).unwrap();
         let ids: Vec<i64> = db.episodes(show).unwrap().iter().map(|e| e.id).collect();
-        db.queue_whisper(None, Some(ids[0])).unwrap();
-        assert!(db.claim_whisper(ids[0], "Whisper is listening").unwrap());
+        db.queue_listening(None, Some(ids[0])).unwrap();
+        assert!(db.claim_listening(ids[0], "Kanaria is listening").unwrap());
         assert!(db.claim_subs(ids[1]).unwrap());
         drop(db);
 
         let db = Db::open(&dir.join("telly.sqlite")).unwrap();
         let states: Vec<String> = db.episodes(show).unwrap().into_iter().map(|e| e.subs_state).collect();
-        assert_eq!(states, ["whisper", "pending"]);
-        // A file you pick while Whisper listens stays, whether Whisper is turned away or fails.
-        assert!(db.claim_whisper(ids[0], "Whisper is listening").unwrap());
+        assert_eq!(states, ["listen", "pending"]);
+        // A file you pick while it's listened to stays, whether OpenRouter turns it away or Kanaria fails.
+        assert!(db.claim_listening(ids[0], "Kanaria is listening").unwrap());
         db.set_subs(ids[0], "synced", "chosen by hand", "mine.srt", None, Some(0)).unwrap();
         db.listen_later(ids[0], "OpenRouter is busy").unwrap();
-        db.fail_subs(ids[0], "Whisper: stopped").unwrap();
+        db.fail_subs(ids[0], "Kanaria: stopped").unwrap();
         let e = db.episodes(show).unwrap().remove(0);
         assert_eq!((e.subs_state.as_str(), e.subs_detail.as_str()), ("synced", "chosen by hand"));
         // And when the show's subtitles are all found again: only the other episode's are.

@@ -29,8 +29,7 @@ use crate::media::{self, Plan};
 use crate::subs::{self, Line};
 use crate::sync;
 use crate::jimaku;
-use crate::util::Helper;
-use crate::{anilist, aniskip, games, heard, matching, openrouter, scan};
+use crate::{anilist, aniskip, games, heard, kanaria, matching, openrouter, scan};
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -220,7 +219,7 @@ pub struct Jobs {
     /// The episode `words_worker` is working out the words of, for the title
     /// bar's list (the title bar itself leaves it out).
     pub working_out: Mutex<Option<Task>>,
-    /// A download (Whisper's model).
+    /// A download (Kanaria's model).
     pub download: Mutex<Option<Task>>,
     /// Stops the running conversion (the show was removed, or Telly is closing).
     cancel_media: AtomicBool,
@@ -482,7 +481,7 @@ fn place(backend: &Backend, episode: &Episode) -> Place {
 }
 
 /// The most useful episode waiting for `kind` work: "media", "probe", "subs",
-/// "whisper" or "catch up".
+/// "listen" or "catch up".
 fn pick(backend: &Backend, kind: &str) -> Option<(Show, Episode, usize)> {
     let library = library(backend);
     waiting(backend, kind, &library).first().map(|&(show, e, count)| (show.clone(), e.clone(), count))
@@ -527,7 +526,7 @@ pub fn waiting<'a>(backend: &Backend, kind: &str, library: &'a [(Show, Vec<Episo
                 "media" => e.media_state == "pending",
                 // A rip nobody has looked at yet has no plan.
                 "probe" => e.media_state == "pending" && e.media_plan.is_empty(),
-                "whisper" => e.subs_state == "whisper",
+                "listen" => e.subs_state == "listen",
                 // While its subtitles are still to find, finding them reads the rip and makes these.
                 "catch up" => e.media_state == "ready" && !matches!(e.subs_state.as_str(), "pending" | "working") && behind(backend, &e),
                 _ => e.subs_state == "pending",
@@ -1230,16 +1229,16 @@ fn subs_worker(backend: &Backend, n: usize) {
             if listen_after.is_some_and(|at| Instant::now() < at) {
                 continue;
             }
-            if let Some((show, episode, _)) = pick(backend, "whisper") {
+            if let Some((show, episode, _)) = pick(backend, "listen") {
                 if after_the_game(backend) {
                     continue;
                 }
                 let name = listener.name();
-                if backend.db.claim_whisper(episode.id, &format!("{name} is listening")).unwrap_or(false) {
+                if backend.db.claim_listening(episode.id, &format!("{name} is listening")).unwrap_or(false) {
                     set_task(slot, Some(task(&show, &episode, &format!("{name} is listening to"))));
                     let result = match &listener {
                         Listener::OpenRouter { key, model } => openrouter_subtitles(backend, slot, &ffmpeg, &ffprobe, key, model, &episode),
-                        Listener::Local { whisper, model } => whisper_subtitles(backend, &ffmpeg, &ffprobe, whisper, model, &episode),
+                        Listener::Kanaria { folder } => kanaria_subtitles(backend, slot, &ffmpeg, &ffprobe, folder, &episode),
                     };
                     set_task(slot, None);
                     match result {
@@ -1290,8 +1289,8 @@ fn pictures_after(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &Path, 
 pub enum Listener {
     /// A model on OpenRouter, with the key for it.
     OpenRouter { key: String, model: String },
-    /// whisper.cpp on this computer, with its model.
-    Local { whisper: PathBuf, model: PathBuf },
+    /// Kanaria on this computer, with its folder in the models folder.
+    Kanaria { folder: PathBuf },
 }
 
 impl Listener {
@@ -1299,18 +1298,17 @@ impl Listener {
     pub fn name(&self) -> &'static str {
         match self {
             Listener::OpenRouter { model, .. } => openrouter::maker(model),
-            Listener::Local { .. } => "Whisper",
+            Listener::Kanaria { .. } => "Kanaria",
         }
     }
 }
 
-/// OpenRouter once Settings has a key for it, else whisper.cpp when it and a model are here.
+/// OpenRouter once Settings has a key for it, else Kanaria once it's downloaded.
 pub fn listener(backend: &Backend, tools: &crate::tools::Tools) -> Option<Listener> {
     if let Some((key, model)) = openrouter::chosen(backend) {
         return Some(Listener::OpenRouter { key, model });
     }
-    let (whisper, model) = tools.whisper.clone().zip(tools.whisper_model.clone())?;
-    Some(Listener::Local { whisper, model })
+    tools.kanaria.clone().map(|folder| Listener::Kanaria { folder })
 }
 
 /// Makes subtitles from the episode's Japanese audio with a model on
@@ -1357,7 +1355,7 @@ fn openrouter_subtitles(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &
         let _ = std::fs::remove_file(heard_path(i, cut));
     }
     let maker = openrouter::maker(model);
-    // Repeating itself over music is Whisper's habit.
+    // Repeating itself over music is Whisper large v3's habit.
     let lines = if maker == "Whisper" { without_repeats(lines) } else { lines };
     // Kept unless you picked a file meanwhile.
     if backend.db.settle_subs(episode.id, "synced", &format!("Made by {maker} (machine-made)"), maker, None, None)? {
@@ -1384,93 +1382,29 @@ fn transcribe_patiently(api: &str, key: &str, model: &str, wav: &[u8]) -> Result
     }
 }
 
-/// Where Whisper's models come from: whisper.cpp's own on Hugging Face.
-const WHISPER_MODELS_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
-/// The model used unless Settings picks a bigger one.
-pub const WHISPER_MODEL_NAME: &str = "ggml-small-q5_1.bin";
-
-/// The model file Settings picked ("whisper.model"), else the small one.
-pub fn whisper_model_name(backend: &Backend) -> String {
-    match backend.db.setting_str("whisper.model") {
-        name if name.is_empty() => WHISPER_MODEL_NAME.to_string(),
-        name => name,
-    }
-}
-
-/// A file made only for a while, removed when it goes out of use: the audio
-/// read out for Whisper (46 MB an episode), however listening to it ends.
-struct Scratch<'a>(&'a Path);
-
-impl Drop for Scratch<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0);
-    }
-}
-
-/// Makes subtitles from the episode's Japanese audio with whisper.cpp,
-/// marked as machine-made. Whisper times them itself, so they need no sync.
-fn whisper_subtitles(backend: &Backend, ffmpeg: &Path, ffprobe: &Path, whisper: &Path, model: &Path, episode: &Episode) -> Result<()> {
+/// Makes subtitles from the episode's Japanese audio with Kanaria (its
+/// folder in the models folder), marked as machine-made and timed by what it
+/// hears. The audio is read out whole (46 MB for 24 minutes) and heard in
+/// pieces of about 20 seconds (kanaria.rs).
+fn kanaria_subtitles(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &Path, ffprobe: &Path, folder: &Path, episode: &Episode) -> Result<()> {
     let source = Path::new(&episode.path);
-    std::fs::create_dir_all(backend.dirs.subs())?;
-    let subs_dir = std::path::absolute(backend.dirs.subs()).unwrap_or_else(|_| backend.dirs.subs());
-    let wav = subs_dir.join(format!("{}.whisper.wav", episode.id));
-    // One transcript per model, so a bigger model's isn't taken for a smaller one's.
-    let made_by = model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    // whisper.cpp adds ".srt" to this.
-    let out = subs_dir.join(format!("{}.whisper.{made_by}", episode.id));
-    let srt = subs_dir.join(format!("{}.whisper.{made_by}.srt", episode.id));
-    // A transcript newer than the model and the rip is still good (a retry after an error).
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let fresh = matches!((modified(&srt), modified(model), modified(source)), (Some(s), Some(m), Some(r)) if s > m && s > r);
-    if !fresh {
-        let probe = media::probe(ffprobe, source)?;
-        let _wav = Scratch(&wav);
-        let status = read_rip(backend, episode, || {
-            crate::util::command(ffmpeg)
-                .args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-i"])
-                .arg(source)
-                .args(["-map", &format!("0:a:{}", media::japanese_audio(&probe)), "-vn", "-sn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
-                .arg(&wav)
-                .status_within(crate::util::WHOLE_RIP)
-                .context("running ffmpeg")
-        })?;
-        if !status.success() {
-            return Err(anyhow!("ffmpeg couldn’t read the audio"));
-        }
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 12);
-        // -mc 0: no text carried from one window to the next, which stops
-        // Whisper repeating itself over music. -ml 60: lines of about 20
-        // characters (it counts bytes), timed from the words in them.
-        let output = crate::util::command(whisper)
-            .arg("-m")
-            .arg(model)
-            .args(["-l", "ja", "-t", &threads.to_string(), "-mc", "0", "-ml", "60", "-osrt", "-np", "-of"])
-            .arg(&out)
-            .arg("-f")
-            .arg(&wav)
-            .current_dir(whisper.parent().unwrap_or(Path::new(".")))
-            .output_within(crate::util::LISTENING)
-            .context("running whisper.cpp")?;
-        if !output.status.success() {
-            let text = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("whisper.cpp stopped: {}", text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no message")));
-        }
-    }
-    let bytes = std::fs::read(&srt).context("reading what Whisper wrote")?;
-    let lines = without_repeats(subs::parse("whisper.srt", &bytes)?);
+    let track = media::japanese_audio(&media::probe(ffprobe, source)?);
+    let samples = read_rip(backend, episode, || media::read_audio(ffmpeg, source, track, kanaria::RATE, None, None))?;
+    let lines = kanaria::Kanaria::load(folder)?.hear(&samples, |heard| update_task(slot, None, heard));
     // Kept unless you picked a file meanwhile.
-    if backend.db.settle_subs(episode.id, "synced", "Made by Whisper (machine-made)", "Whisper", None, None)? {
+    if backend.db.settle_subs(episode.id, "synced", "Made by Kanaria (machine-made)", "Kanaria", None, None)? {
         write_lines(backend, episode.id, &lines)?;
         crate::premine::prepare(backend, episode.id);
     }
     Ok(())
 }
 
-/// Whisper sometimes repeats a sentence over music ("彼らは「魔道士」と呼ばれる。"
-/// again and again): a line saying the same thing as the one before (or a
-/// sentence of it) is dropped, and a line that's one sentence over and over
-/// keeps it once. A short reply after a line that starts with it ("はい" after
-/// "はい、わかりました") is someone speaking, and stays.
+/// Whisper large v3 (on OpenRouter) sometimes repeats a sentence over music
+/// ("彼らは「魔道士」と呼ばれる。" again and again): a line saying the same
+/// thing as the one before (or a sentence of it) is dropped, and a line
+/// that's one sentence over and over keeps it once. A short reply after a
+/// line that starts with it ("はい" after "はい、わかりました") is someone
+/// speaking, and stays.
 pub fn without_repeats(lines: Vec<Line>) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::with_capacity(lines.len());
     for mut line in lines {
@@ -1490,48 +1424,52 @@ pub fn without_repeats(lines: Vec<Line>) -> Vec<Line> {
     out
 }
 
-/// Downloads Whisper's model (the one Settings picked) into Telly's models folder, in the background.
-pub fn get_whisper_model(backend: std::sync::Arc<Backend>) {
+/// Downloads Kanaria's four files into its folder in Telly's models folder,
+/// in the background. A file already downloaded isn't downloaded again.
+pub fn get_kanaria(backend: std::sync::Arc<Backend>) {
     std::thread::spawn(move || {
-        let name = whisper_model_name(&backend);
-        let task = |label: &str, progress: f64| {
+        let task = |progress: f64| {
             set_task(
                 &backend.jobs.download,
-                Some(Task { show_id: 0, episode_id: 0, number: 0, title: "Whisper".into(), label: label.into(), progress }),
+                Some(Task { show_id: 0, episode_id: 0, number: 0, title: "Kanaria".into(), label: "Getting Kanaria, which makes Japanese subtitles".into(), progress }),
             )
         };
-        task("Getting Whisper’s Japanese model", 0.0);
+        task(0.0);
         let result = (|| -> Result<()> {
-            let dir = backend.dirs.models();
+            let dir = kanaria::folder(&backend.dirs.models());
             std::fs::create_dir_all(&dir)?;
-            let partial = dir.join(format!("{name}.part"));
             let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(3600))).build().into();
-            let mut response = agent.get(format!("{WHISPER_MODELS_URL}/{name}")).call().map_err(|e| anyhow!("couldn’t download the model ({e})"))?;
-            let total = response.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-            let mut reader = response.body_mut().with_config().limit(2 * 1024 * 1024 * 1024).reader();
-            let mut file = std::fs::File::create(&partial)?;
-            let mut buffer = vec![0u8; 1 << 20];
             let mut done = 0.0;
-            loop {
-                let n = std::io::Read::read(&mut reader, &mut buffer)?;
-                if n == 0 {
-                    break;
+            for name in kanaria::FILES {
+                let path = dir.join(name);
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    done += meta.len() as f64;
+                    continue;
                 }
-                std::io::Write::write_all(&mut file, &buffer[..n])?;
-                done += n as f64;
-                if total > 0.0 {
-                    task("Getting Whisper’s Japanese model", done / total);
+                let partial = dir.join(format!("{name}.part"));
+                let mut response = agent.get(format!("{}/{name}", kanaria::URL)).call().map_err(|e| anyhow!("couldn’t download {name} ({e})"))?;
+                let mut reader = response.body_mut().with_config().limit(1024 * 1024 * 1024).reader();
+                let mut file = std::fs::File::create(&partial)?;
+                let mut buffer = vec![0u8; 1 << 20];
+                loop {
+                    let n = std::io::Read::read(&mut reader, &mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    std::io::Write::write_all(&mut file, &buffer[..n])?;
+                    done += n as f64;
+                    task((done / kanaria::BYTES).min(1.0));
                 }
+                drop(file);
+                std::fs::rename(&partial, &path)?;
             }
-            drop(file);
-            std::fs::rename(&partial, dir.join(&name))?;
             Ok(())
         })();
         set_task(&backend.jobs.download, None);
         if let Err(e) = result {
-            backend.push_event("failed", "Whisper’s model didn’t download", &format!("{e:#}"), 0, 0);
+            backend.push_event("failed", "Kanaria didn’t download", &format!("{e:#}"), 0, 0);
         } else {
-            backend.push_event("done", "Whisper’s model is ready", "Telly can make subtitles for episodes Jimaku has nothing for.", 0, 0);
+            backend.push_event("done", "Kanaria is ready", "Telly can make subtitles for episodes Jimaku has nothing for.", 0, 0);
         }
         backend.refresh_tools();
     });
@@ -2364,7 +2302,7 @@ fn hear_again(backend: &Backend) {
 /// Settles an episode no subtitle file fits: OpenRouter makes its subtitles
 /// when Settings has a key for it; else it has none, and `detail` says why.
 fn no_subtitles(backend: &Backend, episode_id: i64, detail: &str, score: Option<f64>) -> Result<()> {
-    let (state, detail) = if openrouter::chosen(backend).is_some() { ("whisper", "") } else { ("none", detail) };
+    let (state, detail) = if openrouter::chosen(backend).is_some() { ("listen", "") } else { ("none", detail) };
     // Unless you picked a file meanwhile, whose lines stay.
     if backend.db.settle_subs(episode_id, state, detail, "", score, None)? {
         forget_lines(backend, episode_id);
@@ -2383,14 +2321,38 @@ fn forget_lines(backend: &Backend, episode_id: i64) {
     let _ = backend.db.forget_word_score(episode_id);
 }
 
-/// What a model on OpenRouter hears in a few stretches of an episode (see
-/// heard.rs), timed to the episode. Each stretch is a file in the subtitles
-/// folder for a moment.
+/// What a model on OpenRouter, or Kanaria, hears in a few stretches of an
+/// episode (see heard.rs), timed to the episode. For OpenRouter each stretch
+/// is a file in the subtitles folder for a moment.
 /// The stretches are cut from the rip holding the drive's turn (`turn`), and
-/// sent to be heard after it's let go, so the drive isn't held while OpenRouter listens.
-fn listen<T>(backend: &Backend, ffmpeg: &Path, probe: &media::Probe, key: &str, model: &str, episode: &Episode, turn: impl FnOnce() -> T) -> Result<Vec<Vec<Line>>> {
+/// heard after it's let go, so the drive isn't held while they're listened to.
+fn listen<T>(backend: &Backend, ffmpeg: &Path, probe: &media::Probe, listener: &Listener, episode: &Episode, turn: impl FnOnce() -> T) -> Result<Vec<Vec<Line>>> {
     let source = Path::new(&episode.path);
     let track = media::japanese_audio(probe);
+    let (key, model) = match listener {
+        Listener::OpenRouter { key, model } => (key, model),
+        Listener::Kanaria { folder } => {
+            let stretches: Vec<(f64, Vec<i16>)> = {
+                let _turn = turn();
+                heard::stretches(probe.duration)
+                    .into_iter()
+                    .map(|(start, length)| Ok((start, media::read_audio(ffmpeg, source, track, kanaria::RATE, Some(start), Some(length))?)))
+                    .collect::<Result<_>>()?
+            };
+            let kanaria = kanaria::Kanaria::load(folder)?;
+            return Ok(stretches
+                .into_iter()
+                .map(|(start, samples)| {
+                    let mut lines = kanaria.hear(&samples, |_| {});
+                    for line in &mut lines {
+                        line.start += start;
+                        line.end += start;
+                    }
+                    lines
+                })
+                .collect());
+        }
+    };
     std::fs::create_dir_all(backend.dirs.subs())?;
     let piece = backend.dirs.subs().join(format!("{}.stretch.wav", episode.id));
     let api = openrouter::api_address();
@@ -2578,13 +2540,13 @@ fn find_subtitles(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &Path, 
     });
     std::fs::create_dir_all(backend.dirs.subs())?;
     crate::util::write_whole(&tried_path(backend, episode.id), serde_json::to_vec(&tried)?)?;
-    // A doubtful fit, or none: what OpenRouter hears in a few stretches says
+    // A doubtful fit, or none: what OpenRouter or Kanaria hears in a few stretches says
     // whose words these are, and where they're said. If it can't be asked, or
     // what it hears places no file, the timing's own answer stands.
     if best.as_ref().is_none_or(|b| b.synced.score < GOOD_SYNC) {
-        if let Some((key, model)) = openrouter::chosen(backend) {
-            let maker = openrouter::maker(&model);
-            let heard = listen(backend, ffmpeg, &probe, &key, &model, episode, || {
+        if let Some(listener) = listener(backend, &backend.tools()) {
+            let maker = listener.name();
+            let heard = listen(backend, ffmpeg, &probe, &listener, episode, || {
                 let turn = reading();
                 update_task(slot, Some(&format!("{maker} is listening to {} {}", show.title, episode.number)), 0.0);
                 turn
@@ -2909,42 +2871,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    /// Kanaria makes an episode's subtitles, when TELLY_KANARIA_DIR has its
+    /// files and TELLY_KANARIA_CLIP is a rip with Japanese speech (ffmpeg on PATH).
     #[test]
-    fn the_audio_read_out_for_whisper_goes_however_listening_ends() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("telly-whisper-wav-{}", std::process::id()));
+    fn kanaria_makes_subtitles_for_an_episode() {
+        let (Some(folder), Some(clip)) = (std::env::var_os("TELLY_KANARIA_DIR"), std::env::var_os("TELLY_KANARIA_CLIP")) else { return };
+        let dir = std::env::temp_dir().join(format!("telly-kanaria-made-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let tool = |name: &str, script: &str| {
-            let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
-        };
-        let ffprobe = tool("ffprobe", r#"echo '{"streams":[{"index":0,"codec_type":"audio","codec_name":"aac","tags":{"language":"jpn"}}],"format":{"duration":"1400"}}'"#);
-        // Writes the audio where it's told (the last argument), as ffmpeg does; one stops part-way.
-        let ffmpeg = tool("ffmpeg", r#"for last; do :; done; printf 'RIFF' > "$last""#);
-        let ffmpeg_failing = tool("ffmpeg-failing", r#"for last; do :; done; printf 'RIFF' > "$last"; exit 1"#);
-        let whisper = tool("whisper", "echo 'failed to load the model' >&2; exit 1");
-        let model = dir.join("ggml-small.bin");
-        std::fs::write(&model, b"model").unwrap();
-        let rip = dir.join("1.mkv");
-        std::fs::write(&rip, b"rip").unwrap();
         let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
-        let episodes = vec![crate::db::NewEpisode { number: 1, path: rip.to_string_lossy().into_owned(), size: 3, duration: 1400.0 }];
+        let episodes = vec![crate::db::NewEpisode { number: 1, path: clip.to_string_lossy().into_owned(), size: 1, duration: 1400.0 }];
         let show = backend.db.add_show(&crate::db::NewShow { folder: "Show".into(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
         let episode = backend.db.episodes(show).unwrap().remove(0);
-        let wavs = || -> Vec<String> {
-            std::fs::read_dir(backend.dirs.subs()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|f| f.ends_with(".wav")).collect()
-        };
-        // Whisper stops, ffmpeg stops, and a whisper.cpp that isn't there.
-        let gone = dir.join("no-whisper");
-        for (ffmpeg, whisper, said) in [(&ffmpeg, &whisper, "failed to load the model"), (&ffmpeg_failing, &whisper, "couldn’t read the audio"), (&ffmpeg, &gone, "running whisper.cpp")] {
-            let error = whisper_subtitles(&backend, ffmpeg, &ffprobe, whisper, &model, &episode).unwrap_err();
-            assert!(format!("{error:#}").contains(said), "{error:#}");
-            assert_eq!(wavs(), Vec::<String>::new(), "{said}");
+        backend.db.queue_listening(None, Some(episode.id)).unwrap();
+        assert!(backend.db.claim_listening(episode.id, "Kanaria is listening").unwrap());
+        let found = crate::tools::find_files(&dir, &dir, "");
+        let slot = Mutex::new(None);
+        let started = Instant::now();
+        kanaria_subtitles(&backend, &slot, &found.ffmpeg.unwrap(), &found.ffprobe.unwrap(), Path::new(&folder), &episode).unwrap();
+        println!("made in {:?}", started.elapsed());
+        let episode = backend.db.episode(episode.id).unwrap().unwrap();
+        assert_eq!((episode.subs_state.as_str(), episode.subs_detail.as_str(), episode.subs_file.as_str()), ("synced", "Made by Kanaria (machine-made)", "Kanaria"));
+        let lines = read_lines(&backend, episode.id);
+        for line in &lines {
+            println!("{:8.2} {:8.2}  {}", line.start, line.end, line.text);
         }
+        assert!(!lines.is_empty());
+        assert!(lines.iter().all(|l| l.start < l.end && l.text.chars().count() <= 32));
+        assert!(lines.windows(2).all(|w| w[0].end <= w[1].start + 1e-6));
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3118,15 +3071,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let open = || Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
         let backend = open();
-        // A show on a drive that's unplugged: episodes still to get ready, one queued for Whisper, one ready but behind.
+        // A show on a drive that's unplugged: episodes still to get ready, one queued to have subtitles made, one ready but behind.
         let unplugged = dir.join("unplugged");
         let episodes = (1..=4).map(|number| crate::db::NewEpisode { number, path: unplugged.join(format!("{number}.mkv")).to_string_lossy().into_owned(), size: 1, duration: 1400.0 }).collect();
         let away = backend.db.add_show(&crate::db::NewShow { folder: unplugged.to_string_lossy().into_owned(), title: "Away".into(), episodes, ..Default::default() }).unwrap();
         let eps = backend.db.episodes(away).unwrap();
-        backend.db.queue_whisper(None, Some(eps[1].id)).unwrap();
+        backend.db.queue_listening(None, Some(eps[1].id)).unwrap();
         backend.db.media_ready(eps[2].id, &eps[2].path, 0, 0).unwrap();
         backend.db.set_subs(eps[2].id, "synced", "", "", None, None).unwrap();
-        let kinds = ["media", "probe", "subs", "whisper", "catch up"];
+        let kinds = ["media", "probe", "subs", "listen", "catch up"];
         let waiting_for = |backend: &Backend, kind: &str| -> Vec<i64> {
             let library = library(backend);
             waiting(backend, kind, &library).into_iter().map(|(_, e, _)| e.id).collect()
@@ -3572,7 +3525,7 @@ mod tests {
     }
 
     #[test]
-    fn whisper_s_repeats_are_dropped() {
+    fn whisper_large_v3_s_repeats_are_dropped() {
         let line = |start: f64, text: &str| Line { start, end: start + 2.0, text: text.into(), ruby: vec![], speaker: String::new(), sign: false };
         let lines = vec![
             line(0.0, "そこは魔法の世界。"),

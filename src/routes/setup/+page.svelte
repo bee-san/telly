@@ -616,7 +616,7 @@
             <b>OpenRouter{#if claudeFound}<span class="optional">Optional</span>{/if}</b>
             <small>
               Makes subtitles for episodes Jimaku has nothing for, about 4 cents an episode, and nothing until then.
-              {#if claudeFound}Claude Code is on this computer and answers Explain and Previously on, so Telly works without this key: Whisper on this computer makes those subtitles instead.
+              {#if claudeFound}Claude Code is on this computer and answers Explain and Previously on, so Telly works without this key: Kanaria on this computer makes those subtitles instead.
               {:else if claude}Claude Code isn’t on this computer, so it also answers Explain and Previously on.
               {:else}Telly is looking for Claude Code: with it on this computer, this key is optional.{/if}
             </small>

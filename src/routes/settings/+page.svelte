@@ -217,7 +217,7 @@
     { label: "Updates", page: "backup", group: "updates", words: "version newer install latest release" },
     { label: "Jimaku", page: "subtitles", group: "finding" },
     { label: "Subtitle size", page: "subtitles", group: "finding" },
-    { label: "Machine-made subtitles", page: "subtitles", group: "machine", words: "whisper openrouter model mai-transcribe elevenlabs" },
+    { label: "Machine-made subtitles", page: "subtitles", group: "machine", words: "kanaria openrouter model mai-transcribe elevenlabs" },
     { label: "Play the next episode when one ends", page: "playing", group: "play", words: "autoplay countdown" },
     { label: "Skip endings", page: "playing", group: "play", words: "outro credits" },
     { label: "End card", page: "playing", group: "play", words: "summary stats countdown" },
@@ -519,27 +519,13 @@
     return `Made: ${what}. Waiting for Hachidori to take it (it goes to the browser’s Hachidori once they’re linked).`;
   });
 
-  /** whisper.cpp's multilingual models, smallest first. */
-  const WHISPER_MODELS = [
-    ["ggml-small-q5_1.bin", "Small · 190 MB"],
-    ["ggml-medium-q5_0.bin", "Medium · 539 MB"],
-    ["ggml-large-v3-turbo-q5_0.bin", "Large v3 turbo · 574 MB"],
-    ["ggml-large-v3-q5_0.bin", "Large v3 · 1.1 GB"],
-  ];
-
-  async function chooseWhisperModel(file: string) {
-    await set("whisper.model", file);
-    // Asked for again every 5 seconds anyway.
-    status = await call<Status>("status").catch(() => status);
-  }
-
-  async function getWhisperModel() {
+  async function getKanaria() {
     try {
-      await call("getWhisperModel");
+      await call("getKanaria");
       // The title bar takes over from here, so this goes after a few seconds.
-      toast({ key: "whispermodel", state: "working", title: "Getting Whisper’s Japanese model", text: "The title bar shows how it’s going." }, 6000);
+      toast({ key: "kanaria", state: "working", title: "Getting Kanaria", text: "The title bar shows how it’s going." }, 6000);
     } catch (e) {
-      toast({ key: "whispermodel", state: "failed", title: "Couldn’t get Whisper’s model", text: errorText(e) });
+      toast({ key: "kanaria", state: "failed", title: "Couldn’t get Kanaria", text: errorText(e) });
     }
   }
 
@@ -964,16 +950,14 @@
           <h3>Machine-made subtitles</h3>
           {#if str("openrouter.key")}
             <p class="lede">Ready. On a show’s page, <b>Make subtitles with {routerMaker}</b> covers the episodes Jimaku has nothing for. They’re marked as machine-made.</p>
-          {:else if !status?.tools.whisper}
-            <p class="lede">Whisper can make subtitles for episodes Jimaku has nothing for. Telly uses the whisper.cpp Tidepool downloads for voice input, and Tidepool hasn’t downloaded it on this computer yet.</p>
-          {:else if status.tools.whisperModel}
-            <p class="lede">Ready. On a show’s page, <b>Make subtitles with Whisper</b> covers the episodes Jimaku has nothing for. They’re marked as machine-made.</p>
+          {:else if status?.tools.kanaria}
+            <p class="lede">Ready. On a show’s page, <b>Make subtitles with Kanaria</b> covers the episodes Jimaku has nothing for. They’re marked as machine-made.</p>
           {:else}
-            <p class="lede">Whisper can make subtitles for episodes Jimaku has nothing for, marked as machine-made. It needs a model that knows Japanese, from whisper.cpp’s own models.</p>
+            <p class="lede">Kanaria, a Japanese speech model, can make subtitles on this computer for episodes Jimaku has nothing for, marked as machine-made. Get it once (287 MB).</p>
           {/if}
           <div class="card">
             <div class="row">
-              <span class="what"><b>Who makes them</b><small>{str("openrouter.key") ? "A model on OpenRouter, with your OpenRouter key. Each episode’s audio is sent to it." : "Whisper on this computer. With an OpenRouter key, a model on OpenRouter makes them instead."}</small></span>
+              <span class="what"><b>Who makes them</b><small>{str("openrouter.key") ? "A model on OpenRouter, with your OpenRouter key. Each episode’s audio is sent to it." : "Kanaria on this computer, which costs nothing. With an OpenRouter key, a model on OpenRouter makes them instead: a little better, for a few cents an episode."}</small></span>
               <a class="btn quiet" href="#api-keys" data-sveltekit-replacestate>{str("openrouter.key") ? "Change the key" : "Add an OpenRouter key"}</a>
             </div>
             {#if str("openrouter.key")}
@@ -983,18 +967,12 @@
                   {#each ROUTER_MODELS as [id, label]}<option value={id}>{label}</option>{/each}
                 </select>
               </label>
-            {:else if status?.tools.whisper}
-              <label class="row">
-                <span class="what"><b>Model</b><small>Bigger models take longer for each episode.</small></span>
-                <select class="input ctl" value={str("whisper.model", WHISPER_MODELS[0][0])} onchange={(e) => chooseWhisperModel(e.currentTarget.value)}>
-                  {#each WHISPER_MODELS as [file, label]}<option value={file}>{label}</option>{/each}
-                </select>
-              </label>
+            {:else}
               <div class="row">
-                {#if status.tools.whisperModel}
-                  <span class="muted mono path">{status.tools.whisperModel}</span>
+                {#if status?.tools.kanaria}
+                  <span class="muted mono path">{status.tools.kanaria}</span>
                 {:else}
-                  <button type="button" class="btn quiet" onclick={getWhisperModel}>Get model</button>
+                  <button type="button" class="btn quiet" onclick={getKanaria}>Get Kanaria</button>
                 {/if}
               </div>
             {/if}
@@ -1285,7 +1263,7 @@
               </span>
             </label>
             <label class="row tall">
-              <span class="what"><b>OpenRouter API key</b><small>With a key, a model on OpenRouter makes subtitles for the episodes Jimaku has nothing for, and each episode’s audio is sent to it. Without one, Whisper on this computer does. gpt-oss on OpenRouter also answers Explain and Previously on when Claude Code isn’t on this computer, or is but can’t answer (signed out, its limit reached): the lines each question is about are then sent to OpenRouter.</small></span>
+              <span class="what"><b>OpenRouter API key</b><small>With a key, a model on OpenRouter makes subtitles for the episodes Jimaku has nothing for, and each episode’s audio is sent to it. Without one, Kanaria on this computer does. gpt-oss on OpenRouter also answers Explain and Previously on when Claude Code isn’t on this computer, or is but can’t answer (signed out, its limit reached): the lines each question is about are then sent to OpenRouter.</small></span>
               <span class="inline">
                 <input class="input mono grow" type={showRouterKey ? "text" : "password"} value={str("openrouter.key")} onchange={(e) => set("openrouter.key", e.currentTarget.value.trim())} />
                 <button type="button" class="btn quiet" onclick={() => (showRouterKey = !showRouterKey)}>{showRouterKey ? "Hide" : "Show"}</button>

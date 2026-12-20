@@ -592,7 +592,7 @@ pub fn make_sheet(ffmpeg: &Path, video: &Path, duration: f64, output: &Path) -> 
     std::fs::rename(&partial, output).context("saving the seek bar’s pictures")
 }
 
-/// Reads one audio track as mono 16-bit samples at `rate` Hz (for syncing and Whisper).
+/// Reads one audio track as mono 16-bit samples at `rate` Hz (for syncing and Kanaria).
 pub fn read_audio(ffmpeg: &Path, path: &Path, audio: usize, rate: u32, start: Option<f64>, length: Option<f64>) -> Result<Vec<i16>> {
     read_audio_filtered(ffmpeg, path, audio, rate, start, length, None)
 }

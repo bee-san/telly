@@ -521,7 +521,7 @@ impl Backend {
         series::gather(self);
         recommend::gather(self);
         // Subtitles were found, or found missing and queued to be made, under the old show's name.
-        self.db.requeue_subs(Some(id), &["none", "failed", "check", "synced", "nokey", "whisper"])?;
+        self.db.requeue_subs(Some(id), &["none", "failed", "check", "synced", "nokey", "listen"])?;
         // And those being worked on, from the old match.
         self.jobs.find_again(&self.db, Some(id));
         self.jobs.forget_jimaku();
@@ -540,7 +540,7 @@ impl Backend {
         self.fetch_cover(id, title.cover.clone());
         series::gather(self);
         recommend::gather(self);
-        self.db.requeue_subs(Some(id), &["none", "failed", "check", "synced", "nokey", "whisper"])?;
+        self.db.requeue_subs(Some(id), &["none", "failed", "check", "synced", "nokey", "listen"])?;
         self.jobs.find_again(&self.db, Some(id));
         self.jobs.forget_jimaku();
         self.jobs.poke();

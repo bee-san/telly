@@ -530,7 +530,7 @@ mod tests {
         let local = &backend.dirs.local;
         let subs = backend.dirs.subs();
         std::fs::create_dir_all(&subs).unwrap();
-        for name in [format!("{episode}.json"), format!("{episode}.tried.json"), format!("{episode}.timing.json"), format!("{episode}.whisper.small.srt")] {
+        for name in [format!("{episode}.json"), format!("{episode}.tried.json"), format!("{episode}.timing.json")] {
             std::fs::write(subs.join(name), b"[]").unwrap();
         }
         // Pieces of audio being heard, and a file half written: not wanted.
@@ -554,7 +554,7 @@ mod tests {
         assert!(made["bytes"].as_u64().unwrap() > 0);
         assert!(!dir.join("Telly backup.zip.part").exists());
         let mut expected: Vec<String> = vec!["anilist-list.json".into(), "known-words.json".into(), "telly-backup.json".into(), "telly-log.sqlite".into(), "telly.sqlite".into()];
-        for name in [format!("{episode}.json"), format!("{episode}.timing.json"), format!("{episode}.tried.json"), format!("{episode}.whisper.small.srt")] {
+        for name in [format!("{episode}.json"), format!("{episode}.timing.json"), format!("{episode}.tried.json")] {
             expected.push(format!("subtitles/{name}"));
         }
         expected.sort();

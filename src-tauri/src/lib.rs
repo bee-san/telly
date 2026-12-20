@@ -24,6 +24,7 @@ mod hachidori;
 pub mod jimaku;
 pub mod heard;
 pub mod jobs;
+pub mod kanaria;
 pub mod known;
 pub mod library;
 pub mod lookups;

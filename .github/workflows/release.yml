@@ -66,6 +66,16 @@ jobs:
 
       - run: npm ci
 
+      # Kanaria runs in sherpa-onnx's DLLs. They're fetched before the build, which links to
+      # them (SHERPA_ONNX_LIB_DIR), so the installer can take them from here
+      # (tauri.bundle.conf.json puts them beside telly.exe).
+      - name: sherpa-onnx's DLLs
+        shell: bash
+        run: |
+          curl -fsSL https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib.tar.bz2 | tar xj -C src-tauri
+          mv src-tauri/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib src-tauri/sherpa-onnx
+          echo "SHERPA_ONNX_LIB_DIR=$GITHUB_WORKSPACE/src-tauri/sherpa-onnx/lib" >> "$GITHUB_ENV"
+
       # Downloads Hachidori, then builds the app and its NSIS installer.
       - run: npm run release
 

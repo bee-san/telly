@@ -74,7 +74,7 @@ export function subsLabel(state: string, score: number | null, file: string, det
       return { text: "None found", tone: "bad" };
     case "nokey":
       return { text: "Needs a Jimaku key", tone: "bad" };
-    case "whisper":
+    case "listen":
       return { text: `Waiting for ${maker}`, tone: "wait" };
     case "failed":
       return { text: "Failed", tone: "bad" };

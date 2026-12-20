@@ -1,0 +1,4 @@
+numpy
+pykakasi
+rapidfuzz
+sherpa-onnx

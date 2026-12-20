@@ -42,6 +42,17 @@ jobs:
       - run: mkdir build
         shell: bash
 
+      # sherpa-onnx's DLLs and import libraries (Kanaria runs in them), fetched for each run: left
+      # to its build, they'd land in target/, where the Rust cache keeps the folder but not the
+      # .lib, and linking then fails.
+      - name: sherpa-onnx's libraries
+        shell: bash
+        run: |
+          cd "$(cygpath -u "$RUNNER_TEMP")"
+          curl -fsSL https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib.tar.bz2 | tar xj
+          ls sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib/lib/sherpa-onnx-c-api.lib
+          echo "SHERPA_ONNX_LIB_DIR=$RUNNER_TEMP/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib/lib" >> "$GITHUB_ENV"
+
       - run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked --no-run
 
       # Kanaria runs in sherpa-onnx's DLLs, which its build puts in target/debug. The tests run

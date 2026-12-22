@@ -18,6 +18,7 @@ use crate::log::{Log, Sitting};
 use crate::media;
 use crate::mining::{self, Mining};
 use crate::names::{self, Names};
+use crate::opus;
 use crate::own_hachidori::{self, Own};
 use crate::parts;
 use crate::nyaa;
@@ -527,6 +528,22 @@ struct Ahead {
     at: Mutex<(PathBuf, u64, u64, u64)>,
 }
 
+/// The player's view of an MKV's track list, where `bytes` (read from `start`) has some of it: see opus.rs.
+fn describe_opus(file: &mut std::fs::File, start: u64, bytes: &mut [u8], mime: &str) -> Result<()> {
+    if mime != "video/x-matroska" || start >= opus::HEAD {
+        return Ok(());
+    }
+    let mut head = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.take(opus::HEAD).read_to_end(&mut head)?;
+    opus::say_length(&mut head);
+    if let Some(described) = head.get(start as usize..) {
+        let n = described.len().min(bytes.len());
+        bytes[..n].copy_from_slice(&described[..n]);
+    }
+    Ok(())
+}
+
 fn read_range(path: &Path, range: Option<&str>) -> Result<Served> {
     let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let total = file.metadata()?.len();
@@ -547,12 +564,14 @@ fn read_range(path: &Path, range: Option<&str>) -> Result<Served> {
             file.seek(SeekFrom::Start(start))?;
             let mut bytes = vec![0; (end - start + 1) as usize];
             file.read_exact(&mut bytes)?;
+            describe_opus(&mut file, start, &mut bytes, mime)?;
             Ok(Served { bytes, mime, range: Some((start, end, total)) })
         }
         None if total > CHUNK && mime.starts_with("video/") => {
             // A whole video in one answer would be huge; answer as a range so the player pages through it.
             let mut bytes = vec![0; CHUNK as usize];
             file.read_exact(&mut bytes)?;
+            describe_opus(&mut file, 0, &mut bytes, mime)?;
             Ok(Served { bytes, mime, range: Some((0, CHUNK - 1, total)) })
         }
         None => {

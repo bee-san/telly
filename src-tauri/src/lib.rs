@@ -35,6 +35,7 @@ pub mod mining;
 pub mod names;
 pub mod nyaa;
 pub mod openrouter;
+pub mod opus;
 pub mod own_hachidori;
 pub mod parts;
 pub mod phone;

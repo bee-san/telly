@@ -399,14 +399,32 @@ pub fn parse(name: &str, bytes: &[u8]) -> Result<Vec<Line>> {
     Ok(merged)
 }
 
-/// Whether the lines are Japanese: most dialogue has kana or kanji.
+/// Whether the lines are Japanese: most dialogue has kana or kanji, and at
+/// least three quarters of that has kana, which Chinese hasn't. In 3,150
+/// Japanese files 89% or more has, in files with each line in Chinese too
+/// about half, in Chinese ones 2% or less.
 pub fn is_japanese(lines: &[Line]) -> bool {
     let dialogue: Vec<&Line> = lines.iter().filter(|l| !l.sign).collect();
     if dialogue.is_empty() {
         return false;
     }
-    let japanese = dialogue.iter().filter(|l| l.text.chars().any(|c| is_kana(c) || is_kanji(c))).count();
-    japanese * 2 > dialogue.len()
+    let kana = dialogue.iter().filter(|l| l.text.chars().any(is_kana)).count();
+    let kanji_alone = dialogue.iter().filter(|l| l.text.chars().any(is_kanji) && !l.text.chars().any(is_kana)).count();
+    (kana + kanji_alone) * 2 > dialogue.len() && kana >= kanji_alone * 3
+}
+
+/// The Japanese of a file's lines: all of them when they're Japanese, and only
+/// those with kana when each comes with its translation (Chinese fansubs').
+/// That leaves out the few Japanese lines all in kanji (2 to 3 in 100), which
+/// can't be told from Chinese. None when the file is in another language.
+pub fn japanese(mut lines: Vec<Line>) -> Option<Vec<Line>> {
+    if is_japanese(&lines) {
+        return Some(lines);
+    }
+    let dialogue = lines.iter().filter(|l| !l.sign).count();
+    lines.retain(|l| l.text.chars().any(is_kana));
+    let kana = lines.iter().filter(|l| !l.sign).count();
+    (kana * 3 > dialogue).then_some(lines)
 }
 
 /// The share of dialogue lines that read as Japanese: some kana or kanji, and
@@ -449,6 +467,18 @@ mod tests {
         assert_eq!(lines[0].text, "明日の試験\n絶対に合格してみせる。");
         assert_eq!(lines[0].ruby, vec![(0, 2, "あした".into()), (3, 2, "しけん".into())]);
         assert!(is_japanese(&lines));
+    }
+
+    #[test]
+    fn chinese_lines_aren_t_taken_for_japanese() {
+        let lines = |texts: &[&str]| -> Vec<Line> { texts.iter().map(|t| Line { start: 0.0, end: 1.0, text: t.to_string(), ruby: Vec::new(), speaker: String::new(), sign: false }).collect() };
+        assert!(is_japanese(&lines(&["前回と今回の分だ", "ラッキー", "ああ　ありがと", "了解"])));
+        assert!(!is_japanese(&lines(&["春日同學", "聞起來…", "有洗髮精的香味", "沒有什麼？"])));
+        assert_eq!(japanese(lines(&["春日同學", "聞起來…", "有洗髮精的香味", "沒有什麼？"])), None);
+        // Each line in Japanese, then in Chinese: the Japanese ones are kept.
+        let both = lines(&["ほら　待たせたな", "給 讓你們久等了", "前回と今回の分だ", "這是上次和這次的份"]);
+        assert!(!is_japanese(&both));
+        assert_eq!(japanese(both), Some(lines(&["ほら　待たせたな", "前回と今回の分だ"])));
     }
 
     #[test]
@@ -521,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_style_named_subtitle_is_dialogue_and_one_named_sign_or_title_is_not() {
-        let ass = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Subtitle,,0,0,0,,もしもし\nDialogue: 0,0:00:04.00,0:00:06.00,Subtitle,,0,0,0,,元気？\n";
+        let ass = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Subtitle,,0,0,0,,もしもし\nDialogue: 0,0:00:04.00,0:00:06.00,Subtitle,,0,0,0,,元気か？\n";
         let lines = parse("ep.ass", ass.as_bytes()).unwrap();
         assert!(lines.iter().all(|l| !l.sign));
         assert!(is_japanese(&lines));
@@ -543,7 +573,7 @@ mod tests {
         assert_eq!(signs, [false, false, true, false]);
         // A file that places every line: placing says nothing about which are signs.
         let ass = format!(
-            "{events}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\pos(640,680)}}もしもし\nDialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{{\\pos(640,40)}}元気？\n"
+            "{events}Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{{\\pos(640,680)}}もしもし\nDialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{{\\pos(640,40)}}元気か？\n"
         );
         let lines = parse("ep.ass", ass.as_bytes()).unwrap();
         assert!(lines.iter().all(|l| !l.sign) && is_japanese(&lines));

@@ -1199,6 +1199,7 @@ fn subs_worker(backend: &Backend, n: usize) {
         backend.jobs.wait(&mut seen, Duration::from_secs(5));
         let tools = backend.tools();
         if n == 0 {
+            drop_other_languages(backend);
             keep_own_files(backend);
             hear_again(backend);
         }
@@ -2257,11 +2258,7 @@ pub fn sync_file_in_pieces(path: &Path, name: &str, ratio: f64, timing: &Timing,
 }
 
 fn japanese_lines(path: &Path, name: &str) -> Result<Vec<Line>> {
-    let lines = subs::parse(name, &std::fs::read(path)?)?;
-    if !subs::is_japanese(&lines) {
-        return Err(anyhow!("not Japanese"));
-    }
-    Ok(lines)
+    subs::japanese(subs::parse(name, &std::fs::read(path)?)?).ok_or_else(|| anyhow!("not Japanese"))
 }
 
 fn fit_of(synced: &sync::Synced, lines: &[Line], made_for: bool) -> matching::Fit {
@@ -2307,7 +2304,7 @@ fn screened(file: &jimaku::Local) -> Option<std::sync::Arc<Vec<(f64, f64)>>> {
     let spans = std::fs::read(&file.path)
         .ok()
         .and_then(|bytes| subs::parse(&file.name, &bytes).ok())
-        .filter(|lines| subs::is_japanese(lines))
+        .and_then(subs::japanese)
         .map(|lines| std::sync::Arc::new(lines.iter().filter(|l| !l.sign).map(|l| (l.start, l.end)).collect::<Vec<_>>()));
     if let Ok(mut c) = cache.lock() {
         c.insert(file.path.clone(), spans.clone());
@@ -2371,6 +2368,26 @@ pub fn pick_subtitles(files: &[jimaku::Local], pool: &[jimaku::Local], timing: &
         }
     }
     (best, tried)
+}
+
+/// Looks once more for subtitles for the episodes whose kept lines aren't
+/// Japanese: Telly took Chinese subtitles for Japanese ones before (see
+/// `subs::is_japanese`).
+fn drop_other_languages(backend: &Backend) {
+    if backend.db.setting_i64("subs.japanese", 0) >= 1 {
+        return;
+    }
+    for episode in backend.db.all_episodes().unwrap_or_default() {
+        if !matches!(episode.subs_state.as_str(), "synced" | "check" | "manual") {
+            continue;
+        }
+        let lines = read_lines(backend, episode.id);
+        if !lines.is_empty() && !subs::is_japanese(&lines) {
+            let _ = std::fs::remove_file(lines_path(backend, episode.id));
+            let _ = backend.db.set_subs_state(episode.id, "pending", "");
+        }
+    }
+    let _ = backend.db.set_setting("subs.japanese", &serde_json::json!(1));
 }
 
 /// Once OpenRouter has a key, looks once more for subtitles for the episodes
@@ -3631,6 +3648,34 @@ mod tests {
             fourth.join().unwrap();
         });
         assert_eq!(turns.queue().reading, 0);
+    }
+
+    #[test]
+    fn chinese_subtitles_kept_as_japanese_give_way_to_the_japanese_file() {
+        let dir = std::env::temp_dir().join(format!("telly-chinese-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rips = dir.join("rips");
+        std::fs::create_dir_all(&rips).unwrap();
+        let japanese = "1\n00:00:01,000 --> 00:00:03,000\nそこは魔法の世界。\n\n2\n00:00:04,000 --> 00:00:06,000\n彼らは魔道士と呼ばれる。\n";
+        let chinese = "1\n00:00:01,000 --> 00:00:03,000\n那是魔法的世界。\n\n2\n00:00:04,000 --> 00:00:06,000\n他們被稱為魔導士。\n";
+        for (name, text) in [("Show - 01.cht.srt", chinese), ("Show - 01.jpn.srt", japanese), ("Show - 02.cht.srt", chinese), ("Show - 03.jpn.srt", japanese)] {
+            std::fs::write(rips.join(name), text).unwrap();
+        }
+        let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
+        let episodes = (1..=3).map(|number| crate::db::NewEpisode { number, path: rips.join(format!("Show - 0{number}.mkv")).to_string_lossy().into_owned(), size: 1, duration: 1400.0 }).collect();
+        let show = backend.db.add_show(&crate::db::NewShow { folder: rips.to_string_lossy().into_owned(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        // What Telly kept before it told Chinese from Japanese.
+        for (episode, (name, text)) in backend.db.episodes(show).unwrap().iter().zip([("Show - 01.cht.srt", chinese), ("Show - 02.cht.srt", chinese), ("Show - 03.jpn.srt", japanese)]) {
+            write_lines(&backend, episode.id, &subs::parse(name, text.as_bytes()).unwrap()).unwrap();
+            backend.db.set_subs(episode.id, "synced", &format!("beside the rip · {AS_IT_IS}"), name, None, Some(0)).unwrap();
+        }
+        drop_other_languages(&backend);
+        keep_own_files(&backend);
+        let after = backend.db.episodes(show).unwrap();
+        let told: Vec<(&str, &str)> = after.iter().map(|e| (e.subs_state.as_str(), read_lines(&backend, e.id).first().map_or("", |l| if l.text == "そこは魔法の世界。" { "Japanese" } else { "Chinese" }))).collect();
+        assert_eq!(told, [("synced", "Japanese"), ("pending", ""), ("synced", "Japanese")]);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

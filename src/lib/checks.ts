@@ -9,6 +9,7 @@ export const IN_SETTINGS: Record<string, { name: string; page: string }> = {
   ffmpeg: { name: "ffmpeg", page: "playing" },
   clip: { name: "Pictures and audio for cards", page: "playing" },
   jimaku: { name: "Subtitles", page: "keys" },
+  machine: { name: "Machine-made subtitles", page: "subtitles" },
   anki: { name: "Anki", page: "cards" },
   fields: { name: "Note type", page: "cards" },
   deck: { name: "Deck", page: "cards" },
@@ -132,6 +133,11 @@ export function checks(f: Facts): Check[] {
   else if (f.jimaku === null) add("jimaku", "wait", "Checking the Jimaku API key…");
   else if (f.jimaku === "") add("jimaku", "ok", "Jimaku takes the API key.");
   else add("jimaku", "bad", f.jimaku);
+  if (status) {
+    if (String(settings["openrouter.key"] ?? "").trim()) add("machine", "ok", "A model on OpenRouter makes subtitles for episodes Jimaku has nothing for.");
+    else if (status.tools.kanaria) add("machine", "ok", "Kanaria makes subtitles on this computer for episodes Jimaku has nothing for.");
+    else add("machine", "off", "Get Kanaria (287 MB) so Telly can make subtitles for episodes Jimaku has nothing for.");
+  }
 
   // Anki
   if (status) {

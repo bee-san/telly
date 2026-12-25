@@ -82,7 +82,7 @@
 //! with its length.
 
 use crate::anilist;
-use crate::backend::{shared_setting, Backend};
+use crate::backend::{left_out_setting, shared_setting, Backend};
 use crate::db::{NewEpisode, NewShow, Show};
 use crate::relink::{self, below, folder_of, join, parts};
 use crate::series::Graph;
@@ -147,7 +147,8 @@ pub fn place(library: &Library, graph: &Graph, shows: &[Show], id: i64, whole: b
     if whole {
         return Some(anime);
     }
-    let season = graph.seasons_from(root).iter().position(|e| e.anime.id == id).map(|at| join(&anime, &[&format!("Season {:02}", at + 1)]));
+    // Seasons are numbered from the anime's first series: a film (its first entry too) goes by its own name.
+    let season = graph.seasons_from(root).iter().filter(|e| e.is_series()).position(|e| e.anime.id == id).map(|at| join(&anime, &[&format!("Season {:02}", at + 1)]));
     Some(season.filter(|folder| !taken(folder)).unwrap_or_else(|| join(&anime, &[&folder_name(&title)])))
 }
 
@@ -510,14 +511,17 @@ fn gone(backend: &Arc<Backend>, folder: &str) -> Result<()> {
 
 /// Adds what's in a library's folder that isn't in Telly yet: each folder as
 /// an anime and, in a movies library, each loose video as a film. Before
-/// that, the shows whose rips are gone from it are seen to (`gone`). False
-/// when the folder can't be read.
+/// that, the shows whose rips are gone from any of your libraries' folders
+/// are seen to (`gone`): one moved here from a folder read after this one is
+/// found where it is now, not added again. False when the folder can't be read.
 fn add_folder(backend: &Arc<Backend>, folder: &str) -> bool {
     if !wanted(backend, folder) {
         return true;
     }
     let Ok(entries) = std::fs::read_dir(folder) else { return false };
-    let _ = gone(backend, folder);
+    for library in libraries(backend).unwrap_or_default().iter().flat_map(|l| &l.folders) {
+        let _ = gone(backend, library);
+    }
     let films = libraries(backend).unwrap_or_default().iter().any(|l| l.kind == "movies" && l.folders.iter().any(|f| same(f, folder)));
     let (mut folders, mut videos): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
     for entry in entries.flatten() {
@@ -537,9 +541,14 @@ fn add_folder(backend: &Arc<Backend>, folder: &str) -> bool {
     folders.sort_by(by_name);
     videos.sort_by(by_name);
     let Ok(mut rips) = in_telly(backend) else { return false };
+    // Another library's folder inside this one (Dramas in Series), or a folder holding one, is that library's to read.
+    let others: Vec<String> = libraries(backend).unwrap_or_default().into_iter().flat_map(|l| l.folders).filter(|f| !same(f, folder)).collect();
     for path in &folders {
         if !wanted(backend, folder) {
             return true;
+        }
+        if others.iter().any(|other| below(&path.to_string_lossy(), other).is_some()) {
+            continue;
         }
         if add_anime(backend, folder, &path.to_string_lossy(), &rips) {
             let Ok(now) = in_telly(backend) else { return false };
@@ -733,6 +742,8 @@ fn add_anime(backend: &Arc<Backend>, library: &str, folder: &str, rips: &HashMap
     if new.is_empty() || torrents::going_in(backend, folder) || backend.sheet_open(folder) {
         return false;
     }
+    // What's passed over (a show you removed, what you left out), apart from what's in Telly.
+    let passed_over: HashSet<String> = known.keys().cloned().collect();
     known.extend(videos.iter().filter_map(|v| rips.get(v).map(|(length, _)| (v.clone(), *length))));
     let Ok(scan) = read(backend, folder, &known) else { return false };
     let is_new = |path: &str| new.contains(&key(path));
@@ -745,7 +756,7 @@ fn add_anime(backend: &Arc<Backend>, library: &str, folder: &str, rips: &HashMap
         let mut shows: Vec<Show> = backend.db.shows().unwrap_or_default().into_iter().filter(|s| here.contains(&s.id) && s.anilist_id.is_some()).collect();
         shows.sort_by(|a, b| natural_cmp(&a.folder, &b.folder));
         let base = shows.first().and_then(|s| s.anilist_id);
-        let Some(ids) = patiently(backend, library, || backend.add_as_read(&scan, base, &is_new)) else { return false };
+        let Some(ids) = patiently(backend, library, || backend.add_as_read(&scan, base, &is_new, |path: &str| passed_over.contains(&key(path)))) else { return false };
         added = ids.iter().flat_map(|id| backend.db.episodes(*id).unwrap_or_default()).map(|e| key(&e.path)).collect();
     }
     // What's new and wasn't added is looked at now, and not again. A video Telly can't read yet (still being
@@ -836,6 +847,13 @@ pub fn make_room(backend: &Backend, folder: &str) -> Result<()> {
         let rips: Vec<String> = backend.db.episodes(show.id)?.into_iter().map(|e| e.path).collect();
         let narrowed = rips_folder(&show.folder, &rips);
         if below(&narrowed, folder).is_none() {
+            // What you left out of it is kept by its place in its folder: now in the narrower one, and the rest
+            // isn't in it any more.
+            if let (Some(within), Some(left)) = (below(&show.folder, &narrowed), backend.db.setting(&left_out_setting(show.id))?) {
+                let prefix = format!("{}/", within.join("/"));
+                let left: Vec<String> = serde_json::from_value::<Vec<String>>(left).unwrap_or_default().into_iter().filter_map(|p| p.strip_prefix(&prefix).map(str::to_string)).collect();
+                backend.db.set_setting(&left_out_setting(show.id), &json!(left))?;
+            }
             backend.db.relink(&[(show.id, narrowed)], &[])?;
         } else {
             backend.db.set_setting(&shared_setting(show.id), &json!(true))?;
@@ -946,6 +964,9 @@ mod tests {
         assert_eq!(place(&series(), &graph, &shows, 21305, false, |_| false).as_deref(), Some(r"D:\Media\Anime\Series\Overlord\Overlord - Ple Ple Pleiades"));
         // A film put in a series library goes in its anime's folder by its own name.
         assert_eq!(place(&series(), &graph, &shows, 133845, false, |_| false).as_deref(), Some(r"D:\Media\Anime\Series\Overlord\Overlord - The Sacred Kingdom"));
+        // A film that's all its anime is (no series to be its first season) goes by its own name too, not in Season 01.
+        let lone = Graph::new([entry(20, "Your Name", "MOVIE", 1, 20160826, &[])]);
+        assert_eq!(place(&series(), &lone, &[], 20, false, |_| false).as_deref(), Some(r"D:\Media\Anime\Series\Your Name\Your Name"));
         // Nor is an entry Telly hasn't asked AniList about placed.
         assert_eq!(place(&series(), &Graph::new([entry(1, "Other", "TV", 12, 20200101, &[])]), &[], 2, false, |_| false), None);
     }
@@ -1086,12 +1107,15 @@ mod tests {
         let shared = |id: i64| backend.db.setting_bool(&shared_setting(id), false);
         // Its rips are a season folder down: it's pointed there.
         let apart = add(r"D:\Anime\One-Punch Man", &[r"Season 3\02.mkv", r"Season 3\03.mkv"]);
+        // An episode you left out when it was added stays left out, by its place in the narrower folder.
+        backend.db.set_setting(&left_out_setting(apart), &json!(["Season 3/01.mkv", "Extras/NCOP.mkv"])).unwrap();
         // Its rips are in the anime's folder itself: it's no longer looked in for new episodes.
         let within = add(r"D:\Anime\Mushishi", &["01.mkv", "02.mkv"]);
         let other = add(r"D:\Anime\Monster", &[r"Season 1\01.mkv"]);
         make_room(&backend, r"D:\Anime\One-Punch Man\Season 01").unwrap();
         make_room(&backend, r"D:\Anime\Mushishi\Season 02").unwrap();
         assert_eq!((folder_of(apart).as_str(), shared(apart)), (r"D:\Anime\One-Punch Man\Season 3", false));
+        assert_eq!(backend.db.setting(&left_out_setting(apart)).unwrap(), Some(json!(["01.mkv"])));
         assert_eq!((folder_of(within).as_str(), shared(within)), (r"D:\Anime\Mushishi", true));
         assert_eq!((folder_of(other).as_str(), shared(other)), (r"D:\Anime\Monster", false));
         // A show's own folder needs no room made in it.
@@ -1157,6 +1181,29 @@ mod tests {
         assert_eq!(length(&backend, &in_library), Some(1400.0));
         moved(&backend, &series, &elsewhere);
         assert_eq!((length(&backend, &in_library), length(&backend, &not_in_one)), (None, Some(1400.0)));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_library_s_folder_inside_another_s_is_left_for_its_own_library() {
+        let dir = std::env::temp_dir().join(format!("telly-library-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap());
+        let Some(ffmpeg) = backend.tools().ffmpeg else { return }; // making a video to read needs ffmpeg
+        let (series, dramas) = (dir.join("Series"), dir.join("Series").join("Dramas"));
+        let clip = dramas.join("Quartet").join("Quartet - NCOP.mkv");
+        std::fs::create_dir_all(clip.parent().unwrap()).unwrap();
+        let made = std::process::Command::new(&ffmpeg).args(["-v", "quiet", "-f", "lavfi", "-i", "color=c=black:s=64x36:r=1", "-t", "90", "-c:v", "mpeg4", "-y"]).arg(&clip).status().unwrap();
+        assert!(made.success());
+        let (series, dramas) = (series.to_string_lossy().into_owned(), dramas.to_string_lossy().into_owned());
+        backend.db.set_setting("libraries", &json!([library("series", &[series.as_str()]), library("series", &[dramas.as_str()])])).unwrap();
+        // Series' look doesn't read Dramas as one anime: nothing in it is looked at, nor passed over.
+        assert!(add_folder(&backend, &series));
+        assert!(passed(&backend, false, |kept| kept.is_empty()));
+        // Dramas' own look reads it.
+        assert!(add_folder(&backend, &dramas));
+        assert!(passed(&backend, false, |kept| kept.contains_key(&key(&clip.to_string_lossy()))));
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1255,6 +1302,26 @@ mod tests {
         let after = backend.db.episodes(renamed).unwrap();
         assert_eq!((after[1].id, after[1].path.as_str(), after[1].position), (before[1].id, join(&series, &["Renamed", "Season 01", "Renamed - 02.mkv"]).as_str(), 600.0));
         assert_eq!(backend.db.show(boxed).unwrap().unwrap().folder, join(&series, &["Boxed (2002)"]));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_show_moved_into_a_library_folder_read_before_its_old_one_is_the_same_show() {
+        let (backend, dir, series) = with_library("moved-up");
+        let other = dir.join("Other").to_string_lossy().into_owned();
+        // The library's first folder is read first.
+        backend.db.set_setting("libraries", &json!([library("series", &[series.as_str(), other.as_str()])])).unwrap();
+        let show = add_show(&backend, &join(&other, &["Frieren"]), &["Frieren - 01.mkv", "Frieren - 02.mkv"], false);
+        add_show(&backend, &join(&other, &["Kept"]), &["Kept - 01.mkv"], false);
+        let first = backend.db.episodes(show).unwrap()[0].id;
+        backend.db.save_position(first, 600.0).unwrap();
+        std::fs::rename(join(&other, &["Frieren"]), join(&series, &["Frieren"])).unwrap();
+        assert!(add_folder(&backend, &series));
+        // It's the same show where it is now, with where you were in it, and nothing was added.
+        assert_eq!(backend.db.shows().unwrap().len(), 2);
+        assert_eq!(backend.db.show(show).unwrap().unwrap().folder, join(&series, &["Frieren"]));
+        assert_eq!(backend.db.episode(first).unwrap().unwrap().position, 600.0);
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }

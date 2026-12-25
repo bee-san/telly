@@ -11,8 +11,8 @@
 //!   →  {"text": "…", "segments": [{"start", "end", "text"}], "words": [{"word", "start", "end"}]}
 //!
 //! Which of `segments` and `words` come back depends on the model's provider.
-//! WAV is the audio all three models take: MAI-Transcribe 2 refuses FLAC
-//! (502), and Whisper large v3 heard nothing in it.
+//! WAV is the audio all three models take: MAI-Transcribe 2, the model before
+//! 2.5, refused FLAC (502), and Whisper large v3 heard nothing in it.
 //! Providers give a request 60 seconds, so an episode goes in pieces.
 //!
 //!   POST /api/v1/chat/completions
@@ -32,7 +32,7 @@ use std::time::Duration;
 
 const API: &str = "https://openrouter.ai/api/v1";
 /// The model used until Settings picks one.
-const MODEL: &str = "microsoft/mai-transcribe-2";
+const MODEL: &str = "microsoft/mai-transcribe-2.5";
 /// The model that answers Explain and Previously on when Claude Code isn't on this computer.
 pub const CHAT_MODEL: &str = "openai/gpt-oss-120b";
 /// About how long a piece of an episode is, in seconds.
@@ -68,7 +68,7 @@ fn check_key_at(api: &str, key: &str) -> Result<()> {
 }
 
 /// OpenRouter's key and the model picked in Settings, when there's a key: it
-/// then makes the subtitles, and not whisper.cpp on this computer.
+/// then makes the subtitles, and not Kanaria on this computer.
 pub fn chosen(backend: &Backend) -> Option<(String, String)> {
     let key = backend.db.setting_str("openrouter.key");
     if key.is_empty() {
@@ -107,11 +107,12 @@ struct Segment {
     text: String,
 }
 
+/// A word heard, and when it's said (seconds).
 #[derive(Deserialize)]
-struct Word {
-    word: String,
-    start: f64,
-    end: f64,
+pub(crate) struct Word {
+    pub word: String,
+    pub start: f64,
+    pub end: f64,
 }
 
 /// OpenRouter answered 429: too many requests for now. How long it asked to
@@ -248,8 +249,9 @@ fn lines(heard: Heard) -> Vec<Line> {
 }
 
 /// Lines from timed words. A line ends with its sentence, at a pause, at a
-/// comma once it's 20 characters long, or at 30 characters.
-fn from_words(words: &[&Word]) -> Vec<Line> {
+/// comma once it's 20 characters long, or at 30 characters. Kanaria's
+/// tokens are made into lines this way too.
+pub(crate) fn from_words(words: &[&Word]) -> Vec<Line> {
     let closes = |w: &Word| !w.word.trim().is_empty() && w.word.trim().chars().all(|c| "。！？!?、,…」』）)".contains(c));
     let mut out = Vec::new();
     let mut text = String::new();

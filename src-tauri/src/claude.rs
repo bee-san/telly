@@ -211,7 +211,13 @@ fn run(exe: &Path, question: &Ask, modern: bool, on_text: &mut impl FnMut(&str),
     // An older Claude Code stops at an option it doesn't know without reading
     // the question, so writing it can fail: what it says about the option is
     // still read below, so the older flags are tried, and it's waited for.
-    let unsent = child.stdin.take().and_then(|mut stdin| stdin.write_all(question.prompt.as_bytes()).err());
+    // It's written alongside, so a Claude Code that doesn't read it (a recap's
+    // question is more than a pipe holds) is still stopped, or timed out.
+    let (sent_tx, sent) = std::sync::mpsc::channel();
+    let (stdin, prompt) = (child.stdin.take(), question.prompt.to_owned());
+    std::thread::spawn(move || {
+        let _ = sent_tx.send(stdin.and_then(|mut stdin| stdin.write_all(prompt.as_bytes()).err()));
+    });
     let stderr = child.stderr.take();
     let errors = std::thread::spawn(move || {
         let mut text = String::new();
@@ -251,6 +257,7 @@ fn run(exe: &Path, question: &Ask, modern: bool, on_text: &mut impl FnMut(&str),
     let _ = child.wait();
     finished.store(true, Ordering::SeqCst);
     let stderr = errors.join().unwrap_or_default();
+    let unsent = sent.recv_timeout(Duration::from_secs(1)).ok().flatten();
     if stop.load(Ordering::SeqCst) {
         return Err(anyhow!("Stopped."));
     }
@@ -289,6 +296,9 @@ static WARMING: AtomicBool = AtomicBool::new(false);
 /// The warm session is out answering, or finishing an answer that was
 /// stopped: a question asked meanwhile waits a moment for it to come back.
 static OUT: AtomicBool = AtomicBool::new(false);
+/// The player has been closed a while: a warm session out answering, or
+/// still starting, is ended when it's back, not kept for a player that's gone.
+static UNWANTED: AtomicBool = AtomicBool::new(false);
 /// How long a question waits for the warm session to come back before
 /// starting a Claude Code of its own (which takes 3 to 15 seconds).
 const WAIT_FOR_SESSION: Duration = Duration::from_secs(5);
@@ -353,6 +363,11 @@ impl Session {
                         self.asked += 1;
                         self.last_used = Instant::now();
                         let answer = if result.trim().is_empty() { text.trim().to_string() } else { result.trim().to_string() };
+                        // Nothing said is no answer, as a Claude Code of its own takes it: kept, it would be the line's for good.
+                        if answer.is_empty() {
+                            self.end();
+                            return Err(anyhow!("Claude gave no answer."));
+                        }
                         return Ok((answer, self));
                     }
                     Some(Err(message)) => {
@@ -413,6 +428,7 @@ fn session_back(kind: &(Option<String>, Option<String>)) -> Option<Session> {
 
 /// Ends the warm session, if there is one ready: the player has been closed a while.
 pub fn end_warm() {
+    UNWANTED.store(true, Ordering::SeqCst);
     let session = SESSION.lock().ok().and_then(|mut slot| slot.take());
     if let Some(session) = session {
         session.end();
@@ -433,6 +449,9 @@ fn take_session(kind: &(Option<String>, Option<String>)) -> Option<Session> {
 
 fn put_back(session: Session) {
     OUT.store(false, Ordering::SeqCst);
+    if UNWANTED.load(Ordering::SeqCst) {
+        return session.end();
+    }
     if session.asked >= SESSION_QUESTIONS {
         let kind = session.kind.clone();
         session.end();
@@ -449,6 +468,7 @@ fn put_back(session: Session) {
 /// Starts a session in the background for the next question, unless one is
 /// ready (or starting) for this model and effort. The player calls this when it opens.
 pub fn warm_up(model: Option<&str>, effort: Option<&str>) {
+    UNWANTED.store(false, Ordering::SeqCst);
     let kind = (model_arg(model), effort.map(str::to_string));
     if find().is_none() {
         return;
@@ -542,6 +562,69 @@ mod tests {
         assert!(format!("{first:#}").to_lowercase().contains("unknown option"), "{first:#}");
         assert_eq!(run(&exe, &question, false, &mut |_| {}, &stop).unwrap(), "答え");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_code_that_never_reads_a_long_question_is_still_stopped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("telly-claude-stuck-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("claude");
+        // Started, but never reading what it's asked, as a Claude Code stuck before it does.
+        std::fs::write(&exe, "#!/bin/sh\nexec sleep 20\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Far more than a pipe holds: what a recap of a long show asks.
+        let prompt = "長い質問。".repeat(200_000);
+        let question = Ask { prompt: &prompt, model: None, effort: None, warm: false };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stopping.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let error = run(&exe, &question, true, &mut |_| {}, &stop).unwrap_err();
+        assert_eq!(format!("{error:#}"), "Stopped.");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The warm session, with a Claude Code that ends each turn having said nothing.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_answer_from_the_warm_session_is_no_answer() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", r#"while read -r line; do echo '{"type":"result","subtype":"success","result":""}'; done"#])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let session = Session { child, stdin, lines, kind: (None, None), asked: 0, last_used: Instant::now() };
+        let said = session.ask("この文は？", &mut |_| {}, &Arc::new(AtomicBool::new(false)));
+        // Not kept as the line's explanation: said as no answer, as a Claude Code of its own's is.
+        assert_eq!(said.err().map(|e| e.to_string()).as_deref(), Some("Claude gave no answer."));
+    }
+
+    /// A warm session out answering when the player has been closed a while.
+    #[cfg(unix)]
+    #[test]
+    fn a_warm_session_back_after_the_player_has_gone_is_ended() {
+        let mut child = std::process::Command::new("sh").args(["-c", "cat >/dev/null"]).stdin(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (_tx, lines) = mpsc::channel();
+        let session = Session { child, stdin, lines, kind: (None, None), asked: 0, last_used: Instant::now() };
+        end_warm();
+        put_back(session);
+        // Not kept waiting for a player that's gone.
+        assert!(SESSION.lock().unwrap().is_none());
     }
 
     fn feed(lines: &[&str]) -> (String, Vec<String>, Option<std::result::Result<String, String>>) {

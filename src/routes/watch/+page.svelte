@@ -714,6 +714,8 @@
   /** `last` is the tick sent on closing, for what was watched since the one before. */
   async function sendTick(last = false) {
     if (!view || !video || firstFrameFor !== view.episode.id || (closed && !last)) return;
+    // The next episode is loading (Next, an episode button): the one still shown was closed, and plays no more.
+    if (!last && view.episode.id !== epId) return;
     if (!last) suggestFilter();
     const batch = pendingLines.splice(0);
     try {
@@ -733,7 +735,9 @@
   }
 
   function handleEvent(ev: CardEvent) {
-    lastEvent = Math.max(lastEvent, ev.id);
+    // A tick sent before the last one came back hears the same events: each is taken once.
+    if (ev.id <= lastEvent) return;
+    lastEvent = ev.id;
     if (ev.state === "done") sat.cards += 1;
     cardToast(ev);
   }
@@ -764,6 +768,8 @@
   }
 
   function hoverText() {
+    // A touch says it's over a line just before it taps it: on the phone a tapped word's lookup pauses, and carries on after, by itself.
+    if (onPhone) return;
     clearResume();
     if (video && !video.paused) {
       video.pause();
@@ -902,6 +908,8 @@
       view.audioTrack = v.audioTrack;
       view.listedAudio = v.listedAudio;
       view.src = v.src;
+      // Later episodes follow the new track, and Telly's copies of them are got ready again: the next may not be ready now.
+      view.next = v.next;
       changed();
     } catch (e) {
       toast({ key: "audio", state: "failed", title: "Couldn’t change audio", text: errorText(e) });
@@ -959,9 +967,11 @@
   function prevLine() {
     if (!dialogue.length) return seekTo(now - 5);
     const i = current;
-    if (i >= 0 && t - dialogue[i].start > 1.0) seekTo(lineStart(dialogue[i]));
-    else if (i > 0) seekTo(lineStart(dialogue[i - 1]));
-    else seekTo(0);
+    if (i >= 0 && t - dialogue[i].start > 1.0) return seekTo(lineStart(dialogue[i]));
+    // Lines that start with this one (two people at once) go with it: back at their start, it would be this one again.
+    let before = i - 1;
+    while (before >= 0 && dialogue[i].start - dialogue[before].start < 0.1) before--;
+    seekTo(before >= 0 ? lineStart(dialogue[before]) : 0);
   }
 
   function nextLine() {
@@ -1026,7 +1036,8 @@
 
   async function mineLine() {
     const l = active[0] ?? dialogue[current];
-    if (!l || !view) return;
+    if (!view) return;
+    if (!l) return flash("No line here to add to your last card");
     try {
       await call("mineLine", { id: view.episode.id, start: l.start, end: l.end, text: l.text });
     } catch (e) {
@@ -1196,7 +1207,11 @@
     explaining = { index, text: "", done: false, error: "", ask: 0 };
     try {
       const r = await call<AskProgress>("explain", { id: view.episode.id, index });
-      if (explaining?.index !== index) return;
+      if (explaining?.index !== index) {
+        // Another line was asked about meanwhile: this one's answer isn't wanted, so Claude stops writing it.
+        if (r.ask && !r.done) call("stopAsk", { ask: r.ask }).catch(() => {});
+        return;
+      }
       if (r.done) explaining = { ...explaining, text: r.text ?? "", done: true };
       else if (r.ask) {
         explaining = { ...explaining, ask: r.ask };
@@ -1208,15 +1223,17 @@
   }
 
   function followExplain(index: number, ask: number) {
+    // The answer being followed is this ask's: one asked again (E off and on) is another's.
+    const following = () => explaining?.index === index && explaining.ask === ask;
     explainPoll = setTimeout(async () => {
-      if (explaining?.index !== index) return;
+      if (!following()) return;
       try {
         const r = await call<AskProgress>("ask", { ask });
-        if (explaining?.index !== index) return;
+        if (!following() || !explaining) return;
         explaining = { ...explaining, text: r.text ?? "", done: !!r.done, error: r.error ?? "", openrouter: r.openrouter };
         if (!r.done) followExplain(index, ask);
       } catch (e) {
-        if (explaining?.index === index) explaining = { ...explaining, done: true, error: errorText(e) };
+        if (following() && explaining) explaining = { ...explaining, done: true, error: errorText(e) };
       }
     }, 250);
   }
@@ -1383,6 +1400,11 @@
       pausedByHover = false;
       clearResume();
       video.play().catch(() => {});
+    }
+    // Back on the end card, the wait for the next episode that the recap held, and its countdown, carry on.
+    if (wasOpen && ended && view?.next && autoplay && !countdownStopped) {
+      stopWaiting();
+      waitForNext(waitRun);
     }
   }
 
@@ -1619,7 +1641,9 @@
   function skipOutro() {
     const end = view?.ending?.end;
     if (!video || end === undefined || !(duration > 0)) return;
-    if (end < duration - 0.1) {
+    // Something after the credits to see (a scene, the next episode's preview), which the button names: it goes there.
+    // Else the credits run to the end (a logo or a card after them at most), and the end card opens, as Skip endings does.
+    if (after) {
       seekTo(end);
       return;
     }
@@ -1789,7 +1813,8 @@
     if (idleTimer) clearTimeout(idleTimer);
     const playing = !!video && !video.paused;
     idleTimer = setTimeout(() => {
-      if (!video || subMenu || audioMenu || help || document.querySelector(".ptop:hover, .pctl:hover")) return;
+      // The pointer resting on the controls keeps them up. A touch leaves what it last touched hovered, so on the phone it doesn't.
+      if (!video || subMenu || audioMenu || help || (!onPhone && document.querySelector(".ptop:hover, .pctl:hover"))) return;
       if (playing && !video.paused && !controls) idle = true;
       else if (onPhone) {
         idle = true;
@@ -1834,13 +1859,14 @@
       return;
     }
     // The end card is up: the episode doesn't play again behind it.
-    if (ended && [" ", "k", "ArrowLeft", "ArrowRight", "ArrowDown"].includes(e.key)) {
+    if (ended && [" ", "k", "K", "ArrowLeft", "ArrowRight", "ArrowDown"].includes(e.key)) {
       e.preventDefault();
       return;
     }
     switch (e.key) {
       case " ":
       case "k":
+      case "K":
         e.preventDefault();
         togglePlay();
         break;
@@ -1934,6 +1960,7 @@
         else if (subMenu) subMenu = false;
         else if (filterPanel) filterPanel = false;
         else if (audioMenu) audioMenu = false;
+        else if (transcript) transcript = false;
         else if (app.fullscreen) toggleFull();
         else if (app.compact) toggleCompact();
         break;

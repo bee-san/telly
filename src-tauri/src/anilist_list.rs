@@ -54,6 +54,7 @@ pub fn sign_in(backend: &Backend, token: &str) -> Result<String> {
     backend.db.set_setting("anilist.user", &json!(user))?;
     backend.db.set_setting("anilist.since", &json!(now_ms()))?;
     backend.db.set_setting("anilist.error", &Value::Null)?;
+    forget_sent(backend)?;
     backend.jobs.poke();
     Ok(user)
 }
@@ -62,7 +63,20 @@ pub fn sign_out(backend: &Backend) -> Result<()> {
     for key in ["anilist.token", "anilist.user", "anilist.since", "anilist.error"] {
         backend.db.set_setting(key, &Value::Null)?;
     }
+    forget_sent(backend)?;
     let _ = std::fs::remove_file(list_path(backend));
+    Ok(())
+}
+
+/// Forgets what was sent to the account signed in to, and the watches looked
+/// at for it (anilist.sent.*, anilist.looked.*). Only what's watched since
+/// signing in counts, so an account signed in to, another or the same one
+/// again, starts with nothing sent: else it got no progress short of the
+/// last account's.
+fn forget_sent(backend: &Backend) -> Result<()> {
+    for key in backend.db.settings()?.keys().filter(|k| k.starts_with("anilist.sent.") || k.starts_with("anilist.looked.")) {
+        backend.db.set_setting(key, &Value::Null)?;
+    }
     Ok(())
 }
 
@@ -186,6 +200,11 @@ fn update(backend: &Backend, token: &str) -> Result<bool> {
 fn send_for(listed: &ListEntry, progress: i64, sent: i64, new: &[(i64, i64)]) -> Option<(&'static str, i64, Option<i64>)> {
     if matches!(listed.status.as_deref(), Some("COMPLETED" | "REPEATING")) && !new.is_empty() {
         let reached = new.iter().map(|w| w.0).max().unwrap_or(0);
+        // A rewatch to the end told all at once (AniList couldn't be reached as you watched): completed again,
+        // as it is when it's told episode by episode. The last episode alone is still no rewatch.
+        if listed.status.as_deref() == Some("COMPLETED") && listed.episodes == Some(reached) && new.iter().any(|w| w.0 < reached) {
+            return Some(("COMPLETED", reached, Some(listed.repeat + 1)));
+        }
         rewatch_change(listed, reached)
     } else if progress > sent {
         change(listed, progress).map(|status| (status, progress, None))
@@ -325,6 +344,24 @@ fn change(entry: &ListEntry, progress: i64) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn signing_out_forgets_what_was_sent_to_the_account() {
+        let dir = std::env::temp_dir().join(format!("telly-anilist-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
+        for (key, value) in [("anilist.token", json!("t")), ("anilist.sent.6702", json!(12)), ("anilist.looked.6702", json!(1_700_000_000_000i64)), ("anilist.group.1.Season 2", json!(20001))] {
+            backend.db.set_setting(key, &value).unwrap();
+        }
+        sign_out(&backend).unwrap();
+        // Another account signed in to gets episodes 4 to 10 though the last one had 12.
+        let settings = backend.db.settings().unwrap();
+        assert!(!settings.keys().any(|k| k.starts_with("anilist.sent.") || k.starts_with("anilist.looked.") || k == "anilist.token"), "{settings:?}");
+        // Which entry a season folder is stays: it's the anime's, not the account's.
+        assert!(settings.contains_key("anilist.group.1.Season 2"));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn show() -> Show {
         Show {
             id: 1,
@@ -443,6 +480,12 @@ mod tests {
         // The first watch of a show raises its progress.
         assert_eq!(send_for(&entry("CURRENT", 3, 0), 4, 3, &[(4, 100)]), Some(("CURRENT", 4, None)));
         assert_eq!(send_for(&entry("COMPLETED", 12, 0), 12, 12, &[]), None);
+        // A rewatch to the end while AniList couldn't be reached, told at once: completed again, one more rewatch.
+        let all: Vec<(i64, i64)> = (1..=12).map(|n| (n, n * 100)).collect();
+        assert_eq!(send_for(&entry("COMPLETED", 12, 1), 12, 12, &all), Some(("COMPLETED", 12, Some(2))));
+        assert_eq!(send_for(&entry("COMPLETED", 12, 0), 12, 12, &[(11, 100), (12, 200)]), Some(("COMPLETED", 12, Some(1))));
+        // The last episode alone is still no rewatch.
+        assert_eq!(send_for(&entry("COMPLETED", 12, 0), 12, 12, &[(12, 100)]), None);
     }
 
     #[test]

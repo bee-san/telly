@@ -118,7 +118,9 @@ fn dice(a: &str, b: &str) -> f64 {
 }
 
 /// The line a card's sentence came from: among lines near `position`, the
-/// exact one nearest the playhead, else the most alike.
+/// exact one nearest the playhead; else the exact one anywhere, nearest first
+/// (one looked up in the transcript or Explain, far from where the episode
+/// is); else the most alike near the playhead.
 pub fn match_line<'a>(lines: &'a [Line], sentence: &str, position: f64) -> Option<&'a Line> {
     let target = squash(sentence);
     if target.is_empty() {
@@ -128,6 +130,10 @@ pub fn match_line<'a>(lines: &'a [Line], sentence: &str, position: f64) -> Optio
     let distance = |l: &&Line| ((l.start + l.end) / 2.0 - position).abs();
     let equal = near.iter().filter(|l| squash(&l.text) == target).min_by(|a, b| distance(a).total_cmp(&distance(b)));
     if let Some(l) = equal {
+        return Some(l);
+    }
+    let anywhere = lines.iter().filter(|l| !l.sign && squash(&l.text) == target).min_by(|a, b| distance(a).total_cmp(&distance(b)));
+    if let Some(l) = anywhere {
         return Some(l);
     }
     // Loosely: a line that holds the whole sentence (Hachidori trimmed it)
@@ -153,6 +159,19 @@ pub fn match_line<'a>(lines: &'a [Line], sentence: &str, position: f64) -> Optio
         .filter(|(score, _)| *score >= 0.5)
         .max_by(|a, b| a.0.total_cmp(&b.0).then(distance(&b.1).total_cmp(&distance(&a.1))))
         .map(|(_, l)| l)
+}
+
+/// Where a card's line starts as it plays: the line of its sentence within
+/// its clip, which may start at the line before (padding "prev") or further
+/// out (500 ms); else where the clip starts, with the usual padding.
+fn line_start(backend: &Backend, job: &MineJob) -> f64 {
+    let sentence = squash(&job.sentence);
+    played_lines(backend, job.episode_id)
+        .iter()
+        .filter(|l| !l.sign && l.start >= job.start - 0.01 && l.start < job.end && squash(&l.text) == sentence)
+        .map(|l| l.start)
+        .next_back()
+        .unwrap_or(job.start + 0.25)
 }
 
 /// Your nudge to an episode's subtitles (Z and X), in seconds.
@@ -229,11 +248,21 @@ fn take_notes(backend: &Backend, ids: &[i64]) -> Result<()> {
             continue;
         }
         let sentence = anki::plain_text(&note.field(&f.sentence).unwrap_or_default());
-        let line = match_line(&lines, &sentence, now.position)
-            .or_else(|| lines.iter().filter(|l| !l.sign && l.start <= now.position + 0.5).next_back())
-            .cloned();
-        let Some(line) = line else {
-            backend.push_event("failed", "Card not finished", "This episode has no subtitle lines to cut a clip from.", note.id, 0);
+        // A note with no sentence takes the line playing. One whose sentence is
+        // none of the episode's lines was made somewhere else (a browser's
+        // Yomitan), and isn't given this episode's picture and audio.
+        let line = if squash(&sentence).is_empty() {
+            lines.iter().filter(|l| !l.sign && l.start <= now.position + 0.5).next_back()
+        } else {
+            match_line(&lines, &sentence, now.position)
+        };
+        let Some(line) = line.cloned() else {
+            let why = if lines.is_empty() {
+                "This episode has no subtitle lines to cut a clip from.".to_string()
+            } else {
+                format!("Its sentence isn’t one of this episode’s lines, so Telly left it as it is: {}", sentence.trim())
+            };
+            backend.push_event("failed", "Card not finished", &why, note.id, 0);
             continue;
         };
         let (start, end) = clip_bounds(&lines, &line, &padding);
@@ -376,7 +405,7 @@ fn finish(backend: &Backend, job: &MineJob) -> Result<()> {
         update.insert(f.audio.clone(), Value::String(format!("[sound:{name}]")));
     }
     if empty(&f.info) {
-        update.insert(f.info.clone(), Value::String(format!("{} · E{:02} · {}", show.title, episode.number, clock(job.start + 0.25))));
+        update.insert(f.info.clone(), Value::String(format!("{} · E{:02} · {}", show.title, episode.number, clock(line_start(backend, job)))));
     }
     if !update.is_empty() {
         anki::update_fields(&url, job.note_id, &update)?;
@@ -401,6 +430,37 @@ mod tests {
     }
 
     #[test]
+    fn a_note_whose_sentence_isn_t_in_the_episode_is_left_as_it_is() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("telly-notes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = std::sync::Arc::new(Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap());
+        let episodes = vec![crate::db::NewEpisode { number: 1, path: "1.mkv".into(), size: 1, duration: 1400.0 }];
+        let show = backend.db.add_show(&crate::db::NewShow { folder: "Show".into(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        let episode = backend.db.episodes(show).unwrap().remove(0);
+        jobs::write_lines(&backend, episode.id, &[line(10.0, "おはよう。"), line(20.0, "元気？")]).unwrap();
+        backend.call("tick", json!({ "id": episode.id, "position": 21.0, "playing": true })).unwrap();
+        // Anki has three notes without pictures: one mined from the line, one made in a browser, one with no sentence.
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        backend.db.set_setting("anki.url", &json!(format!("http://{}", server.server_addr().to_ip().unwrap()))).unwrap();
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(request.as_reader(), &mut body);
+                let note = |id: i64, sentence: &str| json!({ "noteId": id, "modelName": "Kiku", "fields": { "Sentence": { "value": sentence }, "Picture": { "value": "" }, "SentenceAudio": { "value": "" } } });
+                let notes = json!([note(1, "元気？"), note(2, "この記事は猫の飼い方について書かれています。"), note(3, "")]);
+                let _ = request.respond(tiny_http::Response::from_string(json!({ "result": notes, "error": null }).to_string()));
+            }
+        });
+        take_notes(&backend, &[1, 2, 3]).unwrap();
+        let finished = |id: i64| backend.db.has_mine_job_for(id).unwrap();
+        // The one with no sentence takes the line playing.
+        assert_eq!((finished(1), finished(2), finished(3)), (true, false, true));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn matches_the_cards_sentence_to_a_line() {
         let lines = vec![
             line(700.0, "明日の試験、"),
@@ -414,6 +474,28 @@ mod tests {
         let loose = match_line(&lines, "明日の試験絶対合格してみせる", 745.0).unwrap();
         assert_eq!(loose.start, 731.0);
         assert!(match_line(&lines, "全然違う文", 745.0).is_none());
+        // Said far from the playhead (a transcript line minutes back): that line, not the one playing.
+        assert_eq!(match_line(&lines, "明日の試験、絶対に合格してみせる。", 1400.0).unwrap().start, 1000.0);
+    }
+
+    #[test]
+    fn a_card_s_time_is_its_line_s_whatever_the_clip_s_padding() {
+        let dir = std::env::temp_dir().join(format!("telly-card-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
+        let episodes = vec![crate::db::NewEpisode { number: 1, path: "1.mkv".into(), size: 1, duration: 1400.0 }];
+        let show = backend.db.add_show(&crate::db::NewShow { folder: "Show".into(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        let id = backend.db.episodes(show).unwrap()[0].id;
+        let lines = vec![line(744.0, "一"), line(751.5, "二")];
+        jobs::write_lines(&backend, id, &lines).unwrap();
+        let job = |(start, end): (f64, f64)| MineJob {
+            id: 1, note_id: 1, episode_id: id, start, end, sentence: "二".into(), state: String::new(), detail: String::new(), tries: 0, created_at: 0, updated_at: 0,
+        };
+        // With the line before (12:24), the clip starts at 12:23.75, and the card's line is still at 12:31.
+        assert_eq!(line_start(&backend, &job(clip_bounds(&lines, &lines[1], "prev"))), 751.5);
+        assert_eq!(line_start(&backend, &job(clip_bounds(&lines, &lines[1], "500"))), 751.5);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

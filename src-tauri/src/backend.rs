@@ -18,6 +18,7 @@ use crate::log::{Log, Sitting};
 use crate::media;
 use crate::mining::{self, Mining};
 use crate::names::{self, Names};
+use crate::opus;
 use crate::own_hachidori::{self, Own};
 use crate::parts;
 use crate::nyaa;
@@ -372,7 +373,7 @@ pub struct Queue {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Waiting {
-    /// "media", "subs", "whisper", "catch up" or "words".
+    /// "media", "subs", "listen", "catch up" or "words".
     pub kind: String,
     /// What the work is: "Finding subtitles".
     pub what: String,
@@ -429,7 +430,7 @@ pub(crate) fn shared_setting(show_id: i64) -> String {
 
 /// The setting holding the files of a show's folder you left out when you
 /// added it, by their paths in its folder (so they're the same once it's moved).
-fn left_out_setting(show_id: i64) -> String {
+pub(crate) fn left_out_setting(show_id: i64) -> String {
     format!("folder.left.{show_id}")
 }
 
@@ -527,6 +528,22 @@ struct Ahead {
     at: Mutex<(PathBuf, u64, u64, u64)>,
 }
 
+/// The player's view of an MKV's track list, where `bytes` (read from `start`) has some of it: see opus.rs.
+fn describe_opus(file: &mut std::fs::File, start: u64, bytes: &mut [u8], mime: &str) -> Result<()> {
+    if mime != "video/x-matroska" || start >= opus::HEAD {
+        return Ok(());
+    }
+    let mut head = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.take(opus::HEAD).read_to_end(&mut head)?;
+    opus::say_length(&mut head);
+    if let Some(described) = head.get(start as usize..) {
+        let n = described.len().min(bytes.len());
+        bytes[..n].copy_from_slice(&described[..n]);
+    }
+    Ok(())
+}
+
 fn read_range(path: &Path, range: Option<&str>) -> Result<Served> {
     let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let total = file.metadata()?.len();
@@ -534,7 +551,8 @@ fn read_range(path: &Path, range: Option<&str>) -> Result<Served> {
     let wanted = range.and_then(|r| r.trim().strip_prefix("bytes=")).and_then(|r| {
         let (a, b) = r.split_once('-')?;
         let start: u64 = a.trim().parse().ok()?;
-        let end: Option<u64> = b.trim().parse().ok();
+        // An end before the start says nothing: it's read as the rest, as "bytes=100-" is.
+        let end: Option<u64> = b.trim().parse().ok().filter(|end| *end >= start);
         Some((start, end))
     });
     match wanted {
@@ -546,12 +564,14 @@ fn read_range(path: &Path, range: Option<&str>) -> Result<Served> {
             file.seek(SeekFrom::Start(start))?;
             let mut bytes = vec![0; (end - start + 1) as usize];
             file.read_exact(&mut bytes)?;
+            describe_opus(&mut file, start, &mut bytes, mime)?;
             Ok(Served { bytes, mime, range: Some((start, end, total)) })
         }
         None if total > CHUNK && mime.starts_with("video/") => {
             // A whole video in one answer would be huge; answer as a range so the player pages through it.
             let mut bytes = vec![0; CHUNK as usize];
             file.read_exact(&mut bytes)?;
+            describe_opus(&mut file, 0, &mut bytes, mime)?;
             Ok(Served { bytes, mime, range: Some((0, CHUNK - 1, total)) })
         }
         None => {
@@ -607,7 +627,7 @@ impl Backend {
             let _ = db.set_setting(SETUP_DONE, &json!(true));
         }
         // What ffmpeg can do is asked once Telly is open (start): that takes a few seconds.
-        let found = tools::find_files(&dirs.tools(), &dirs.models(), &db.setting_str("tools.ffmpeg"), &db.setting_str("whisper.model"));
+        let found = tools::find_files(&dirs.tools(), &dirs.models(), &db.setting_str("tools.ffmpeg"));
         Ok(Backend {
             db,
             log,
@@ -764,7 +784,7 @@ impl Backend {
     }
 
     fn refind_tools(&self) {
-        let found = tools::find(&self.dirs.tools(), &self.dirs.models(), &self.db.setting_str("tools.ffmpeg"), &self.db.setting_str("whisper.model"));
+        let found = tools::find(&self.dirs.tools(), &self.dirs.models(), &self.db.setting_str("tools.ffmpeg"));
         if let Ok(mut t) = self.tools.write() {
             *t = found;
         }
@@ -868,7 +888,7 @@ impl Backend {
         self.db.set_show_tmdb(show_id, &title).ok()?;
         self.jobs.forget_jimaku();
         // Subtitles were looked for, and maybe queued to be made, under its folder's name alone.
-        let _ = self.db.requeue_subs(Some(show_id), &["none", "nokey", "whisper"]);
+        let _ = self.db.requeue_subs(Some(show_id), &["none", "nokey", "listen"]);
         self.jobs.poke();
         Some(title.cover)
     }
@@ -1038,11 +1058,11 @@ impl Backend {
             episodes,
             step: step.into(),
         };
-        let maker = jobs::listener(self, &self.tools()).map_or("Whisper", |l| l.name());
+        let maker = jobs::listener(self, &self.tools()).map_or("Kanaria", |l| l.name());
         let kinds = [
             ("media", "Getting the video ready".to_string()),
             ("subs", "Finding subtitles".into()),
-            ("whisper", format!("Making subtitles with {maker}")),
+            ("listen", format!("Making subtitles with {maker}")),
             ("catch up", "Catching up the seek bar’s pictures and English lines".into()),
         ];
         let mut waiting: Vec<Waiting> = kinds
@@ -1145,23 +1165,26 @@ impl Backend {
             .collect();
         let tools = self.tools();
         let listener = jobs::listener(self, &tools);
-        let whisper = json!({
+        let making = json!({
             "ready": listener.is_some(),
-            "needsModel": listener.is_none() && tools.whisper.is_some(),
-            "maker": listener.map_or("Whisper", |l| l.name()),
+            "needsModel": listener.is_none() && cfg!(not(target_os = "android")),
+            "maker": listener.map_or("Kanaria", |l| l.name()),
         });
-        Ok(json!({ "card": card, "episodes": rows, "activity": self.activity(), "whisper": whisper, "wordsError": words_error, "completion": self.db.show_completion(id)?, "ripsMissing": rips_missing, "seriesMoved": self.db.setting(&format!("series.of.{id}"))?.is_some(), "following": self.db.setting_bool(&follow::setting(id), false) }))
+        Ok(json!({ "card": card, "episodes": rows, "activity": self.activity(), "making": making, "wordsError": words_error, "completion": self.db.show_completion(id)?, "ripsMissing": rips_missing, "seriesMoved": self.db.setting(&format!("series.of.{id}"))?.is_some(), "following": self.db.setting_bool(&follow::setting(id), false) }))
     }
 
-    /// Files in subtitles of episodes no longer in Telly: a worker may write
-    /// one just after its show is removed.
+    /// Files in subtitles of episodes no longer in Telly (a worker may write
+    /// one just after its show is removed), and what whisper.cpp heard and
+    /// was given to hear before Kanaria took its place ("12.whisper.ggml-small-q5_1.srt",
+    /// "12.whisper.wav"), which nothing reads now.
     fn forget_removed_files(&self) {
         let Ok(here) = self.db.all_episodes() else { return };
         let here: std::collections::HashSet<i64> = here.iter().map(|e| e.id).collect();
         for entry in std::fs::read_dir(self.dirs.subs()).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let id = name.split('.').next().and_then(|id| id.parse::<i64>().ok());
-            if id.is_some_and(|id| !here.contains(&id)) && entry.path().is_file() {
+            let before_kanaria = id.is_some() && name.contains(".whisper.");
+            if (before_kanaria || id.is_some_and(|id| !here.contains(&id))) && entry.path().is_file() {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -1169,7 +1192,7 @@ impl Backend {
 
     /// Removes everything kept in subtitles by these episodes' ids: their
     /// lines, translation, words, the files tried, the rip's timing, its text
-    /// tracks and Whisper's transcripts.
+    /// tracks.
     fn forget_episode_files(&self, ids: &[i64]) {
         let prefixes: Vec<String> = ids.iter().map(|id| format!("{id}.")).collect();
         for entry in std::fs::read_dir(self.dirs.subs()).into_iter().flatten().flatten() {
@@ -1339,7 +1362,7 @@ impl Backend {
             self.db.set_setting(key, value)?;
         }
         match key {
-            "tools.ffmpeg" | "whisper.model" => self.refind_tools(),
+            "tools.ffmpeg" => self.refind_tools(),
             "jimaku.key" => {
                 self.jobs.forget_jimaku();
                 self.db.requeue_subs(None, &["nokey", "none", "failed"])?;
@@ -1514,6 +1537,8 @@ impl Backend {
                 if arg::<Option<bool>>(&args, "force")?.unwrap_or(false) {
                     self.db.set_setting(&format!("convert.force.{id}"), &Value::Bool(true))?;
                 }
+                // Being converted already: that conversion stops, and this one is what's kept.
+                self.jobs.cancel_episode(id);
                 let episode = self.episode_or_err(id)?;
                 let _ = std::fs::remove_file(jobs::copy_path(self, episode.show_id, id));
                 self.db.media_reset(id)?;
@@ -1538,13 +1563,13 @@ impl Backend {
             }
             "freeSpace" => self.free_space(arg(&args, "show")?),
             "setMediaFolder" => self.set_media_folder(arg(&args, "folder")?),
-            "whisperSubs" => {
-                let n = self.db.queue_whisper(arg(&args, "show")?, arg(&args, "id")?)?;
+            "makeSubs" => {
+                let n = self.db.queue_listening(arg(&args, "show")?, arg(&args, "id")?)?;
                 self.jobs.poke();
                 Ok(json!({ "queued": n }))
             }
-            "getWhisperModel" => {
-                jobs::get_whisper_model(self.clone());
+            "getKanaria" => {
+                jobs::get_kanaria(self.clone());
                 Ok(json!({}))
             }
             "setAudio" => self.set_audio(arg(&args, "id")?, arg(&args, "track")?),
@@ -1894,7 +1919,7 @@ mod tests {
         backend.db.set_setting(&format!("audio.track.{kept_show}"), &json!(1)).unwrap();
         let subs = backend.dirs.subs();
         std::fs::create_dir_all(&subs).unwrap();
-        for name in [format!("{episode}.json"), format!("{episode}.tried.json"), format!("{episode}.track2.ass"), format!("{episode}.whisper.small.srt"), format!("{kept_episode}.json")] {
+        for name in [format!("{episode}.json"), format!("{episode}.tried.json"), format!("{episode}.track2.ass"), format!("{kept_episode}.json")] {
             std::fs::write(subs.join(name), b"[]").unwrap();
         }
 
@@ -1928,11 +1953,14 @@ mod tests {
         std::fs::create_dir_all(backend.dirs.covers()).unwrap();
         std::fs::write(backend.cover_path(show), b"cover").unwrap();
         let before = crate::stats::overview(&backend).unwrap();
-        assert_eq!((before["days"][0]["uses"].as_i64(), before["days"][0]["episodes"].as_i64()), (Some(200), Some(2)));
+        let played: Vec<String> = serde_json::from_value(before["days"][0]["played"].clone()).unwrap();
+        let uses: i64 = played.iter().map(|k| before["scores"][k][0].as_i64().unwrap()).sum();
+        assert_eq!((uses, before["days"][0]["episodes"].as_i64()), (200, Some(2)));
 
         backend.remove_show(show).unwrap();
         let after = crate::stats::overview(&backend).unwrap();
         assert_eq!(after["days"], before["days"]);
+        assert_eq!(after["scores"], before["scores"]);
         assert_eq!(after["finished"], before["finished"]);
         let card = &after["shows"][show.to_string()];
         assert_eq!((card["title"].as_str(), card["removed"].as_bool()), (Some("Finished Show"), Some(true)));
@@ -2124,6 +2152,11 @@ mod tests {
         let after = backend.db.episodes(show).unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!((after[0].id, after[0].number, after[0].path.as_str(), after[0].position), (one.id, 1, path("Paprika (2006) [Bluray-1080p].mkv").as_str(), 600.0));
+        // Another film put beside it (the next of its anime) is no episode of this one.
+        rip("Paprika 2.mkv");
+        assert_eq!(backend.rescan(show).unwrap(), 0);
+        assert_eq!(backend.db.episodes(show).unwrap().len(), 1);
+        std::fs::remove_file(path("Paprika 2.mkv")).unwrap();
         // Two new videos don't say which is the film: it's left as it is.
         std::fs::remove_file(path("Paprika (2006) [Bluray-1080p].mkv")).unwrap();
         rip("Paprika CD1.mkv");
@@ -2298,7 +2331,8 @@ mod tests {
         let id = backend.db.episodes(show).unwrap()[0].id;
         let subs = backend.dirs.subs();
         std::fs::create_dir_all(&subs).unwrap();
-        for name in [format!("{id}.json"), format!("{}.json", id + 100), format!("{}.words.json", id + 100), "notes.txt".into()] {
+        // And whisper.cpp's transcript of an episode that's still here, from before Kanaria.
+        for name in [format!("{id}.json"), format!("{}.json", id + 100), format!("{}.words.json", id + 100), format!("{id}.whisper.ggml-small-q5_1.srt"), "notes.txt".into()] {
             std::fs::write(subs.join(name), b"[]").unwrap();
         }
         backend.forget_removed_files();
@@ -2451,6 +2485,9 @@ mod tests {
         assert_eq!(s.range, Some((90, 99, 100)));
         let s = read_range(&path, None).unwrap();
         assert_eq!(s.bytes.len(), 100);
+        // An end before its start is no end, not a read of everything there is.
+        let s = read_range(&path, Some("bytes=50-10")).unwrap();
+        assert_eq!(s.range, Some((50, 99, 100)));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

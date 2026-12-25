@@ -29,8 +29,7 @@ use crate::media::{self, Plan};
 use crate::subs::{self, Line};
 use crate::sync;
 use crate::jimaku;
-use crate::util::Helper;
-use crate::{anilist, aniskip, games, heard, matching, openrouter, scan};
+use crate::{anilist, aniskip, games, heard, kanaria, matching, openrouter, scan};
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -220,7 +219,7 @@ pub struct Jobs {
     /// The episode `words_worker` is working out the words of, for the title
     /// bar's list (the title bar itself leaves it out).
     pub working_out: Mutex<Option<Task>>,
-    /// A download (Whisper's model).
+    /// A download (Kanaria's model).
     pub download: Mutex<Option<Task>>,
     /// Stops the running conversion (the show was removed, or Telly is closing).
     cancel_media: AtomicBool,
@@ -310,6 +309,13 @@ impl Jobs {
         }
         if let Ok((guard, _)) = self.signal.wait_timeout(guard, timeout) {
             *seen = *guard;
+        }
+    }
+
+    /// Stops the conversion if it's of `episode_id` (converted again: Convert this episode).
+    pub fn cancel_episode(&self, episode_id: i64) {
+        if self.media.lock().is_ok_and(|t| t.as_ref().is_some_and(|t| t.episode_id == episode_id)) {
+            self.cancel_media.store(true, Ordering::SeqCst);
         }
     }
 
@@ -452,20 +458,30 @@ fn bucket(number: i64, next: i64, ahead: i64) -> u8 {
     }
 }
 
+/// The next episode of a show you've watched to its end: past every episode,
+/// so all of them are in `bucket` 3, the watched ones.
+const FINISHED: i64 = i64::MAX;
+
 /// How many episodes after a show's next are got ready ahead of the rest.
 fn ahead(backend: &Backend) -> i64 {
     backend.db.setting_i64("convert.ahead", 10).max(1)
 }
 
 /// Where `episode` stands now in the order work goes to episodes (see `pick`).
+/// The episode playing and the one after it come first: the player is about
+/// to need their subtitles.
 fn place(backend: &Backend, episode: &Episode) -> Place {
     let rank = shows_in_order(backend).iter().position(|s| s.id == episode.show_id).unwrap_or(usize::MAX);
-    let next = next_episode(&backend.db.episodes(episode.show_id).unwrap_or_default()).map(|e| e.number).unwrap_or(1);
+    let episodes = backend.db.episodes(episode.show_id).unwrap_or_default();
+    if backend.now_playing().is_some_and(|p| plays_next(&episodes, p.episode_id, episode.id)) {
+        return (0, rank, episode.number);
+    }
+    let next = next_episode(&episodes).map_or(FINISHED, |e| e.number);
     (bucket(episode.number, next, ahead(backend)), rank, episode.number)
 }
 
 /// The most useful episode waiting for `kind` work: "media", "probe", "subs",
-/// "whisper" or "catch up".
+/// "listen" or "catch up".
 fn pick(backend: &Backend, kind: &str) -> Option<(Show, Episode, usize)> {
     let library = library(backend);
     waiting(backend, kind, &library).first().map(|&(show, e, count)| (show.clone(), e.clone(), count))
@@ -496,10 +512,13 @@ pub fn waiting<'a>(backend: &Backend, kind: &str, library: &'a [(Show, Vec<Episo
     let idle = backend.idle_for().is_none_or(|d| d >= IDLE_AFTER);
     let asked = backend.jobs.asked.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let stale = backend.jobs.stale.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // The episode playing and the one after it: the player is about to need their subtitles.
+    let playing = backend.now_playing().map(|p| p.episode_id);
+    let wanted_now = |episodes: &[Episode], e: &Episode| playing.is_some_and(|p| plays_next(episodes, p, e.id));
     let mut found: Vec<((u8, usize, i64), &Show, &Episode, usize)> = Vec::new();
     for (rank, (show, episodes)) in library.iter().enumerate() {
         let count = episodes.len();
-        let next = next_episode(episodes).map(|e| e.number).unwrap_or(1);
+        let next = next_episode(episodes).map_or(FINISHED, |e| e.number);
         // Whether the show's folder is there, looked at once it has work waiting.
         let mut here = None;
         for e in episodes {
@@ -507,7 +526,7 @@ pub fn waiting<'a>(backend: &Backend, kind: &str, library: &'a [(Show, Vec<Episo
                 "media" => e.media_state == "pending",
                 // A rip nobody has looked at yet has no plan.
                 "probe" => e.media_state == "pending" && e.media_plan.is_empty(),
-                "whisper" => e.subs_state == "whisper",
+                "listen" => e.subs_state == "listen",
                 // While its subtitles are still to find, finding them reads the rip and makes these.
                 "catch up" => e.media_state == "ready" && !matches!(e.subs_state.as_str(), "pending" | "working") && behind(backend, &e),
                 _ => e.subs_state == "pending",
@@ -519,7 +538,7 @@ pub fn waiting<'a>(backend: &Backend, kind: &str, library: &'a [(Show, Vec<Episo
             if !*here.get_or_insert_with(|| Path::new(&show.folder).is_dir()) {
                 break;
             }
-            let asked = matches!(kind, "media" | "probe") && asked.contains(&e.id);
+            let asked = (matches!(kind, "media" | "probe") && asked.contains(&e.id)) || (kind == "subs" && wanted_now(episodes, e));
             let bucket = if asked { 0 } else { bucket(e.number, next, ahead) };
             // Only episodes near the next are got ready, but for a copy got ready
             // again for another audio track (follow_audio): it's there already,
@@ -564,21 +583,33 @@ fn update_task(slot: &Mutex<Option<Task>>, label: Option<&str>, progress: f64) {
 /// the subtitles of the episode playing and of the one after it, which the
 /// player is about to need.
 fn after_the_player(backend: &Backend, rip: &Path, wanted: Option<&Episode>) {
-    if backend.jobs.drive(rip).seek_free {
-        return;
-    }
-    let drive = |path: &Path| path.ancestors().last().map(Path::to_path_buf);
-    let waits = || {
-        let Some(playing) = backend.now_playing() else { return false };
-        let Some(open) = backend.db.episode(playing.episode_id).ok().flatten() else { return false };
-        if drive(Path::new(&open.play_path)) != drive(rip) {
-            return false;
-        }
-        !wanted.is_some_and(|e| plays_next(&backend.db.episodes(open.show_id).unwrap_or_default(), open.id, e.id))
-    };
-    while waits() {
+    while player_has_the_drive(backend, rip, wanted) {
         std::thread::sleep(Duration::from_secs(2));
     }
+}
+
+/// Reads `episode`'s rip with `read` as the other reads of a rip do: once the
+/// player is done with its drive (see `after_the_player`), in the drive's turn.
+fn read_rip<T>(backend: &Backend, episode: &Episode, read: impl FnOnce() -> T) -> T {
+    let rip = Path::new(&episode.path);
+    after_the_player(backend, rip, Some(episode));
+    let drive = backend.jobs.drive(rip);
+    let _turn = drive.take(place(backend, episode));
+    read()
+}
+
+/// Whether reading `rip` now waits for the player (see `after_the_player`).
+fn player_has_the_drive(backend: &Backend, rip: &Path, wanted: Option<&Episode>) -> bool {
+    if backend.jobs.drive(rip).seek_free {
+        return false;
+    }
+    let drive = |path: &Path| path.ancestors().last().map(Path::to_path_buf);
+    let Some(playing) = backend.now_playing() else { return false };
+    let Some(open) = backend.db.episode(playing.episode_id).ok().flatten() else { return false };
+    if drive(Path::new(&open.play_path)) != drive(rip) {
+        return false;
+    }
+    !wanted.is_some_and(|e| plays_next(&backend.db.episodes(open.show_id).unwrap_or_default(), open.id, e.id))
 }
 
 /// Whether `episode` is the one playing or the one that plays after it, among its show's `episodes`.
@@ -687,9 +718,7 @@ fn media_worker(backend: &Backend) {
                     let _ = backend.db.media_reset(episode.id);
                     wait_for_room(backend, &episode);
                 }
-                Err(e) => {
-                    let _ = backend.db.media_failed(episode.id, &format!("{e:#}"));
-                }
+                Err(e) => media_failed(backend, &show, &episode, &e),
             }
         }
     }
@@ -736,6 +765,18 @@ fn wait_for_room(backend: &Backend, episode: &Episode) {
     *backend.jobs.copies_wait.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// Gives up on getting an episode's video ready, for `e`; unless its show's
+/// folder went while it was read (its drive unplugged): nothing's wrong with
+/// the episode then, and it waits, as the rest of the show does, until the
+/// folder is back.
+fn media_failed(backend: &Backend, show: &Show, episode: &Episode, e: &anyhow::Error) {
+    if Path::new(&show.folder).is_dir() {
+        let _ = backend.db.media_failed(episode.id, &format!("{e:#}"));
+    } else {
+        let _ = backend.db.media_reset(episode.id);
+    }
+}
+
 /// Reads what's in rips nobody has looked at yet, while `media_worker`
 /// converts. A rip that plays as it is is ready there and then; one that
 /// needs converting goes back, its plan known, for `media_worker`.
@@ -756,9 +797,7 @@ fn probe_worker(backend: &Backend) {
                     let _ = backend.db.media_reset(episode.id);
                     backend.jobs.poke();
                 }
-                Err(e) => {
-                    let _ = backend.db.media_failed(episode.id, &format!("{e:#}"));
-                }
+                Err(e) => media_failed(backend, &show, &episode, &e),
             }
         }
     }
@@ -776,6 +815,7 @@ fn catch_up_worker(backend: &Backend) {
         let Some(ffmpeg) = backend.tools().ffmpeg else { continue };
         if !remembered {
             remember_without_english(backend);
+            time_kept_beside(backend);
             remembered = true;
         }
         while let Some((show, episode, _)) = pick(backend, "catch up") {
@@ -814,6 +854,11 @@ fn catch_up_worker(backend: &Backend) {
                 if from_rip || english {
                     if let Ok(tracks) = media::read_rip(&ffmpeg, rip, &probe, from_rip.then_some(sheet.as_path())) {
                         keep_translation(backend, episode.id, &probe, &tracks);
+                        if english {
+                            if let Ok(Some(episode)) = backend.db.episode(episode.id) {
+                                time_beside(backend, &episode);
+                            }
+                        }
                     }
                 }
             }
@@ -920,11 +965,12 @@ fn part_path(output: &Path) -> PathBuf {
     output.with_extension(format!("{}.part", std::process::id()))
 }
 
-/// Copies being made when Telly last closed, before the work starts again.
+/// Copies, and seek bars' pictures, being made when Telly last closed, before the work starts again.
 pub fn clear_parts(backend: &Backend) {
     for show in std::fs::read_dir(backend.media_dir()).into_iter().flatten().flatten() {
         for file in std::fs::read_dir(show.path()).into_iter().flatten().flatten() {
-            if file.path().extension().is_some_and(|e| e == "part") {
+            // A copy half made, or the seek bar's pictures half made (<episode>.jpg.reading).
+            if file.path().extension().is_some_and(|e| e == "part" || e == "reading") {
                 let _ = std::fs::remove_file(file.path());
             }
         }
@@ -949,6 +995,18 @@ fn tidy(moved: &Path) {
     }
 }
 
+/// Whether an episode plays from a copy of Telly's: a file named as Telly names
+/// its copy of the episode (`copy_path`), in this copies folder or one before.
+/// A play path left on a rip (a relink while the episode was got ready) is a
+/// rip of yours, and never moved.
+fn plays_a_copy(episode: &Episode) -> bool {
+    let path = Path::new(&episode.play_path);
+    let (id, show) = (episode.id.to_string(), episode.show_id.to_string());
+    episode.play_path != episode.path
+        && path.file_stem() == Some(std::ffi::OsStr::new(&id))
+        && path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(&show))
+}
+
 /// Moves Telly's copies of episodes, and every episode's seek-bar pictures,
 /// from the copies folder `before` into the one Settings just chose, in the
 /// background. A file on another drive is copied across, then deleted where
@@ -966,7 +1024,7 @@ pub fn move_copies(backend: Arc<Backend>, before: PathBuf) {
                 tidy(&from);
             }
         }
-        let copies: Vec<Episode> = backend.db.all_episodes().unwrap_or_default().into_iter().filter(|e| !e.play_path.is_empty() && e.play_path != e.path).collect();
+        let copies: Vec<Episode> = backend.db.all_episodes().unwrap_or_default().into_iter().filter(plays_a_copy).collect();
         let task = |progress: f64| {
             let label = "Moving Telly’s copies of episodes".to_string();
             set_task(&backend.jobs.download, Some(Task { show_id: 0, episode_id: 0, number: 0, title: "Telly".into(), label, progress }))
@@ -1116,6 +1174,11 @@ fn convert_video(backend: &Backend, ffmpeg: &Path, encoder: &str, show: &Show, e
     }
     // The seek bar's pictures of the copy, so the player needn't make them when it first plays.
     let _ = media::make_sheet(ffmpeg, &output, probe.duration, &sheet_path(backend, show.id, episode.id));
+    // Stopped as it finished (converted again, or its show removed): this copy isn't the one wanted.
+    if backend.jobs.cancel_media.load(Ordering::SeqCst) {
+        let _ = std::fs::remove_file(&output);
+        return Err(anyhow!("cancelled"));
+    }
     backend.db.media_ready(episode.id, &output.to_string_lossy(), 0, audio as i64)?;
     Ok(())
 }
@@ -1136,6 +1199,7 @@ fn subs_worker(backend: &Backend, n: usize) {
         backend.jobs.wait(&mut seen, Duration::from_secs(5));
         let tools = backend.tools();
         if n == 0 {
+            drop_other_languages(backend);
             keep_own_files(backend);
             hear_again(backend);
         }
@@ -1172,16 +1236,16 @@ fn subs_worker(backend: &Backend, n: usize) {
             if listen_after.is_some_and(|at| Instant::now() < at) {
                 continue;
             }
-            if let Some((show, episode, _)) = pick(backend, "whisper") {
+            if let Some((show, episode, _)) = pick(backend, "listen") {
                 if after_the_game(backend) {
                     continue;
                 }
                 let name = listener.name();
-                if backend.db.claim_whisper(episode.id, &format!("{name} is listening")).unwrap_or(false) {
+                if backend.db.claim_listening(episode.id, &format!("{name} is listening")).unwrap_or(false) {
                     set_task(slot, Some(task(&show, &episode, &format!("{name} is listening to"))));
                     let result = match &listener {
                         Listener::OpenRouter { key, model } => openrouter_subtitles(backend, slot, &ffmpeg, &ffprobe, key, model, &episode),
-                        Listener::Local { whisper, model } => whisper_subtitles(backend, &ffmpeg, &ffprobe, whisper, model, &episode),
+                        Listener::Kanaria { folder } => kanaria_subtitles(backend, slot, &ffmpeg, &ffprobe, folder, &episode),
                     };
                     set_task(slot, None);
                     match result {
@@ -1232,8 +1296,8 @@ fn pictures_after(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &Path, 
 pub enum Listener {
     /// A model on OpenRouter, with the key for it.
     OpenRouter { key: String, model: String },
-    /// whisper.cpp on this computer, with its model.
-    Local { whisper: PathBuf, model: PathBuf },
+    /// Kanaria on this computer, with its folder in the models folder.
+    Kanaria { folder: PathBuf },
 }
 
 impl Listener {
@@ -1241,18 +1305,17 @@ impl Listener {
     pub fn name(&self) -> &'static str {
         match self {
             Listener::OpenRouter { model, .. } => openrouter::maker(model),
-            Listener::Local { .. } => "Whisper",
+            Listener::Kanaria { .. } => "Kanaria",
         }
     }
 }
 
-/// OpenRouter once Settings has a key for it, else whisper.cpp when it and a model are here.
+/// OpenRouter once Settings has a key for it, else Kanaria once it's downloaded.
 pub fn listener(backend: &Backend, tools: &crate::tools::Tools) -> Option<Listener> {
     if let Some((key, model)) = openrouter::chosen(backend) {
         return Some(Listener::OpenRouter { key, model });
     }
-    let (whisper, model) = tools.whisper.clone().zip(tools.whisper_model.clone())?;
-    Some(Listener::Local { whisper, model })
+    tools.kanaria.clone().map(|folder| Listener::Kanaria { folder })
 }
 
 /// Makes subtitles from the episode's Japanese audio with a model on
@@ -1264,7 +1327,7 @@ fn openrouter_subtitles(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &
     const RATE: u32 = 8000;
     let source = Path::new(&episode.path);
     let track = media::japanese_audio(&media::probe(ffprobe, source)?);
-    let cuts = openrouter::cuts(&media::read_audio(ffmpeg, source, track, RATE, None, None)?, RATE as usize);
+    let cuts = openrouter::cuts(&read_rip(backend, episode, || media::read_audio(ffmpeg, source, track, RATE, None, None))?, RATE as usize);
     std::fs::create_dir_all(backend.dirs.subs())?;
     let piece = backend.dirs.subs().join(format!("{}.piece.wav", episode.id));
     let api = openrouter::api_address();
@@ -1279,7 +1342,7 @@ fn openrouter_subtitles(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &
         let heard: Vec<Line> = match std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
             Some(heard) => heard,
             None => {
-                media::write_wav(ffmpeg, source, track, cut[0], cut[1] - cut[0], &piece)?;
+                read_rip(backend, episode, || media::write_wav(ffmpeg, source, track, cut[0], cut[1] - cut[0], &piece))?;
                 let wav = std::fs::read(&piece);
                 let _ = std::fs::remove_file(&piece);
                 let wav = wav.context("reading a piece of the audio")?;
@@ -1299,7 +1362,7 @@ fn openrouter_subtitles(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &
         let _ = std::fs::remove_file(heard_path(i, cut));
     }
     let maker = openrouter::maker(model);
-    // Repeating itself over music is Whisper's habit.
+    // Repeating itself over music is Whisper large v3's habit.
     let lines = if maker == "Whisper" { without_repeats(lines) } else { lines };
     // Kept unless you picked a file meanwhile.
     if backend.db.settle_subs(episode.id, "synced", &format!("Made by {maker} (machine-made)"), maker, None, None)? {
@@ -1326,81 +1389,29 @@ fn transcribe_patiently(api: &str, key: &str, model: &str, wav: &[u8]) -> Result
     }
 }
 
-/// Where Whisper's models come from: whisper.cpp's own on Hugging Face.
-const WHISPER_MODELS_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
-/// The model used unless Settings picks a bigger one.
-pub const WHISPER_MODEL_NAME: &str = "ggml-small-q5_1.bin";
-
-/// The model file Settings picked ("whisper.model"), else the small one.
-pub fn whisper_model_name(backend: &Backend) -> String {
-    match backend.db.setting_str("whisper.model") {
-        name if name.is_empty() => WHISPER_MODEL_NAME.to_string(),
-        name => name,
-    }
-}
-
-/// Makes subtitles from the episode's Japanese audio with whisper.cpp,
-/// marked as machine-made. Whisper times them itself, so they need no sync.
-fn whisper_subtitles(backend: &Backend, ffmpeg: &Path, ffprobe: &Path, whisper: &Path, model: &Path, episode: &Episode) -> Result<()> {
+/// Makes subtitles from the episode's Japanese audio with Kanaria (its
+/// folder in the models folder), marked as machine-made and timed by what it
+/// hears. The audio is read out whole (46 MB for 24 minutes) and heard in
+/// pieces of about 20 seconds (kanaria.rs).
+fn kanaria_subtitles(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &Path, ffprobe: &Path, folder: &Path, episode: &Episode) -> Result<()> {
     let source = Path::new(&episode.path);
-    std::fs::create_dir_all(backend.dirs.subs())?;
-    let subs_dir = std::path::absolute(backend.dirs.subs()).unwrap_or_else(|_| backend.dirs.subs());
-    let wav = subs_dir.join(format!("{}.whisper.wav", episode.id));
-    // One transcript per model, so a bigger model's isn't taken for a smaller one's.
-    let made_by = model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    // whisper.cpp adds ".srt" to this.
-    let out = subs_dir.join(format!("{}.whisper.{made_by}", episode.id));
-    let srt = subs_dir.join(format!("{}.whisper.{made_by}.srt", episode.id));
-    // A transcript newer than the model and the rip is still good (a retry after an error).
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let fresh = matches!((modified(&srt), modified(model), modified(source)), (Some(s), Some(m), Some(r)) if s > m && s > r);
-    if !fresh {
-        let probe = media::probe(ffprobe, source)?;
-        let status = crate::util::command(ffmpeg)
-            .args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-i"])
-            .arg(source)
-            .args(["-map", &format!("0:a:{}", media::japanese_audio(&probe)), "-vn", "-sn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
-            .arg(&wav)
-            .status_within(crate::util::WHOLE_RIP)
-            .context("running ffmpeg")?;
-        if !status.success() {
-            return Err(anyhow!("ffmpeg couldn’t read the audio"));
-        }
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 12);
-        // -mc 0: no text carried from one window to the next, which stops
-        // Whisper repeating itself over music. -ml 60: lines of about 20
-        // characters (it counts bytes), timed from the words in them.
-        let output = crate::util::command(whisper)
-            .arg("-m")
-            .arg(model)
-            .args(["-l", "ja", "-t", &threads.to_string(), "-mc", "0", "-ml", "60", "-osrt", "-np", "-of"])
-            .arg(&out)
-            .arg("-f")
-            .arg(&wav)
-            .current_dir(whisper.parent().unwrap_or(Path::new(".")))
-            .output_within(crate::util::LISTENING)
-            .context("running whisper.cpp")?;
-        let _ = std::fs::remove_file(&wav);
-        if !output.status.success() {
-            let text = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("whisper.cpp stopped: {}", text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no message")));
-        }
-    }
-    let bytes = std::fs::read(&srt).context("reading what Whisper wrote")?;
-    let lines = without_repeats(subs::parse("whisper.srt", &bytes)?);
+    let track = media::japanese_audio(&media::probe(ffprobe, source)?);
+    let samples = read_rip(backend, episode, || media::read_audio(ffmpeg, source, track, kanaria::RATE, None, None))?;
+    let lines = kanaria::Kanaria::load(folder)?.hear(&samples, |heard| update_task(slot, None, heard));
     // Kept unless you picked a file meanwhile.
-    if backend.db.settle_subs(episode.id, "synced", "Made by Whisper (machine-made)", "Whisper", None, None)? {
+    if backend.db.settle_subs(episode.id, "synced", "Made by Kanaria (machine-made)", "Kanaria", None, None)? {
         write_lines(backend, episode.id, &lines)?;
         crate::premine::prepare(backend, episode.id);
     }
     Ok(())
 }
 
-/// Whisper sometimes repeats a sentence over music ("彼らは「魔道士」と呼ばれる。"
-/// again and again): a line saying the same thing as the one before (or a
-/// sentence of it) is dropped, and a line that's one sentence over and over
-/// keeps it once. A short reply after a line that starts with it ("はい" after
-/// "はい、わかりました") is someone speaking, and stays.
+/// Whisper large v3 (on OpenRouter) sometimes repeats a sentence over music
+/// ("彼らは「魔道士」と呼ばれる。" again and again): a line saying the same
+/// thing as the one before (or a sentence of it) is dropped, and a line
+/// that's one sentence over and over keeps it once. A short reply after a
+/// line that starts with it ("はい" after "はい、わかりました") is someone
+/// speaking, and stays.
 pub fn without_repeats(lines: Vec<Line>) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::with_capacity(lines.len());
     for mut line in lines {
@@ -1420,48 +1431,52 @@ pub fn without_repeats(lines: Vec<Line>) -> Vec<Line> {
     out
 }
 
-/// Downloads Whisper's model (the one Settings picked) into Telly's models folder, in the background.
-pub fn get_whisper_model(backend: std::sync::Arc<Backend>) {
+/// Downloads Kanaria's four files into its folder in Telly's models folder,
+/// in the background. A file already downloaded isn't downloaded again.
+pub fn get_kanaria(backend: std::sync::Arc<Backend>) {
     std::thread::spawn(move || {
-        let name = whisper_model_name(&backend);
-        let task = |label: &str, progress: f64| {
+        let task = |progress: f64| {
             set_task(
                 &backend.jobs.download,
-                Some(Task { show_id: 0, episode_id: 0, number: 0, title: "Whisper".into(), label: label.into(), progress }),
+                Some(Task { show_id: 0, episode_id: 0, number: 0, title: "Kanaria".into(), label: "Getting Kanaria, which makes Japanese subtitles".into(), progress }),
             )
         };
-        task("Getting Whisper’s Japanese model", 0.0);
+        task(0.0);
         let result = (|| -> Result<()> {
-            let dir = backend.dirs.models();
+            let dir = kanaria::folder(&backend.dirs.models());
             std::fs::create_dir_all(&dir)?;
-            let partial = dir.join(format!("{name}.part"));
             let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(3600))).build().into();
-            let mut response = agent.get(format!("{WHISPER_MODELS_URL}/{name}")).call().map_err(|e| anyhow!("couldn’t download the model ({e})"))?;
-            let total = response.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-            let mut reader = response.body_mut().with_config().limit(2 * 1024 * 1024 * 1024).reader();
-            let mut file = std::fs::File::create(&partial)?;
-            let mut buffer = vec![0u8; 1 << 20];
             let mut done = 0.0;
-            loop {
-                let n = std::io::Read::read(&mut reader, &mut buffer)?;
-                if n == 0 {
-                    break;
+            for name in kanaria::FILES {
+                let path = dir.join(name);
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    done += meta.len() as f64;
+                    continue;
                 }
-                std::io::Write::write_all(&mut file, &buffer[..n])?;
-                done += n as f64;
-                if total > 0.0 {
-                    task("Getting Whisper’s Japanese model", done / total);
+                let partial = dir.join(format!("{name}.part"));
+                let mut response = agent.get(format!("{}/{name}", kanaria::URL)).call().map_err(|e| anyhow!("couldn’t download {name} ({e})"))?;
+                let mut reader = response.body_mut().with_config().limit(1024 * 1024 * 1024).reader();
+                let mut file = std::fs::File::create(&partial)?;
+                let mut buffer = vec![0u8; 1 << 20];
+                loop {
+                    let n = std::io::Read::read(&mut reader, &mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    std::io::Write::write_all(&mut file, &buffer[..n])?;
+                    done += n as f64;
+                    task((done / kanaria::BYTES).min(1.0));
                 }
+                drop(file);
+                std::fs::rename(&partial, &path)?;
             }
-            drop(file);
-            std::fs::rename(&partial, dir.join(&name))?;
             Ok(())
         })();
         set_task(&backend.jobs.download, None);
         if let Err(e) = result {
-            backend.push_event("failed", "Whisper’s model didn’t download", &format!("{e:#}"), 0, 0);
+            backend.push_event("failed", "Kanaria didn’t download", &format!("{e:#}"), 0, 0);
         } else {
-            backend.push_event("done", "Whisper’s model is ready", "Telly can make subtitles for episodes Jimaku has nothing for.", 0, 0);
+            backend.push_event("done", "Kanaria is ready", "Telly can make subtitles for episodes Jimaku has nothing for.", 0, 0);
         }
         backend.refresh_tools();
     });
@@ -1942,21 +1957,105 @@ const AS_IT_IS: &str = "as it is";
 const BY_HAND: &str = "chosen by hand";
 
 /// Uses a Japanese subtitle file beside the rip as it is: the first of `own`
-/// (see `beside`). Nothing of the rip is read, and no sync moves the file: you
-/// put it there. The others stay on the episode's page to switch to.
+/// (see `beside`). Nothing of the rip is read, and the file is moved only when
+/// it's plainly out of time (see `keep_beside_file`): you put it there. The
+/// others stay on the episode's page to switch to.
 fn keep_beside(backend: &Backend, episode: &Episode, own: &[jimaku::Local]) -> Result<()> {
     keep_beside_file(backend, episode, &own[0], own)
 }
 
-/// Uses `file`, one of the Japanese subtitle files beside the rip (`own`), as it is.
+/// Uses `file`, one of the Japanese subtitle files beside the rip (`own`), as
+/// it is, unless the rip's English lines, once kept, say it's plainly out of
+/// time with the rip: then its lines are moved where those say (see `retimed`).
 fn keep_beside_file(backend: &Backend, episode: &Episode, file: &jimaku::Local, own: &[jimaku::Local]) -> Result<()> {
-    write_lines(backend, episode.id, &japanese_lines(&file.path, &file.name)?)?;
-    let tried: Vec<Tried> = own.iter().map(|f| Tried { name: f.name.clone(), path: f.path.to_string_lossy().into_owned(), score: 0.0, offset_ms: 0, error: String::new(), beside: true }).collect();
+    let lines = japanese_lines(&file.path, &file.name)?;
+    let mut tried: Vec<Tried> = own.iter().map(|f| Tried { name: f.name.clone(), path: f.path.to_string_lossy().into_owned(), score: 0.0, offset_ms: 0, error: String::new(), beside: true }).collect();
+    if let Some(timing) = english_timing(backend, episode) {
+        if let Some(synced) = retimed(&lines, &timing) {
+            if let Some(t) = tried.iter_mut().find(|t| t.path == file.path.to_string_lossy()) {
+                (t.score, t.offset_ms, t.beside) = (synced.score, synced.offset_ms, false);
+            }
+            crate::util::write_whole(&tried_path(backend, episode.id), serde_json::to_vec(&tried)?)?;
+            write_lines(backend, episode.id, &synced.lines)?;
+            let detail = format!("{} · matched to {} · your file beside the rip", describe(&synced), timing.against);
+            backend.db.set_subs(episode.id, "synced", &detail, &file.name, Some(synced.score), Some(synced.offset_ms))?;
+            backend.jobs.words.lock().unwrap_or_else(|e| e.into_inner()).push_back(episode.id);
+            backend.jobs.poke();
+            return Ok(());
+        }
+    }
+    write_lines(backend, episode.id, &lines)?;
     crate::util::write_whole(&tried_path(backend, episode.id), serde_json::to_vec(&tried)?)?;
     backend.db.set_subs(episode.id, "synced", &format!("beside the rip · {AS_IT_IS}"), &file.name, None, Some(0))?;
     backend.jobs.words.lock().unwrap_or_else(|e| e.into_inner()).push_back(episode.id);
     backend.jobs.poke();
     Ok(())
+}
+
+/// How far a file beside the rip must be out before it's moved: you put it
+/// there, and English subtitles can start their lines a little apart from
+/// Japanese ones made for the same video.
+const BESIDE_OUT_MS: i64 = 1000;
+
+/// `lines`, a file beside the rip, synced to `timing` when it's plainly out
+/// of time with it and the sync is sure where its lines go: a second or more
+/// out, at another speed, or cut where a broadcast's ads were. None when it's
+/// in time as it is, or no sync is sure. Pieces are tried even when one
+/// shift fits well: with half its lines in place, a file timed to a broadcast
+/// can.
+fn retimed(lines: &[Line], timing: &Timing) -> Option<sync::Synced> {
+    let one = sync_to(lines, timing);
+    if in_sync(&one) {
+        return None;
+    }
+    let synced = match sync_to_in_pieces(lines, one.ratio, timing) {
+        Some(cut) if cut.score >= one.score => cut,
+        _ => one,
+    };
+    let out = synced.cut || (synced.ratio - 1.0).abs() > 1e-6 || synced.offset_ms.abs() >= BESIDE_OUT_MS;
+    (synced.score >= GOOD_SYNC && out).then_some(synced)
+}
+
+/// The rip's English lines as kept for the player (`keep_translation`), as
+/// the timing a file is matched to. None until they're kept, or when they're
+/// too few to go by (as `media::dialogue_track` has it).
+fn english_timing(backend: &Backend, episode: &Episode) -> Option<Timing> {
+    let lines: Vec<Line> = serde_json::from_slice(&std::fs::read(translation_path(backend, episode.id)).ok()?).ok()?;
+    if lines.len() < 60 {
+        return None;
+    }
+    let mut spans: Vec<(f64, f64)> = lines.iter().filter(|l| !l.sign).map(|l| (l.start, l.end)).collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let end = spans.iter().map(|s| s.1).fold(0.0, f64::max);
+    Some(Timing { spans, length: episode.duration.max(end), against: "the rip’s English subtitles".into(), lead: 0.0, calibration: sync::Calibration::CLEAN })
+}
+
+/// Times, once, the files beside rips used as they are whose rips' English
+/// lines were kept before Telly timed such files (see `time_beside`): a third
+/// of a second an episode.
+fn time_kept_beside(backend: &Backend) {
+    if backend.db.setting_i64("subs.beside_timed", 0) >= 1 {
+        return;
+    }
+    for episode in backend.db.all_episodes().unwrap_or_default() {
+        time_beside(backend, &episode);
+    }
+    let _ = backend.db.set_setting("subs.beside_timed", &serde_json::json!(1));
+}
+
+/// Times an episode's file beside the rip, used as it is, now that the rip's
+/// English lines are kept (see `keep_beside_file`). A file in time is left
+/// as it is, its words not worked out again.
+fn time_beside(backend: &Backend, episode: &Episode) {
+    if episode.subs_state != "synced" || episode.subs_detail != format!("beside the rip · {AS_IT_IS}") {
+        return;
+    }
+    let own = beside(episode);
+    let Some(file) = own.iter().find(|f| f.name == episode.subs_file) else { return };
+    let out = japanese_lines(&file.path, &file.name).ok().zip(english_timing(backend, episode)).is_some_and(|(lines, timing)| retimed(&lines, &timing).is_some());
+    if out {
+        let _ = keep_beside_file(backend, episode, file, &own);
+    }
 }
 
 /// Works out the words of episodes given a file from beside their rip
@@ -2159,11 +2258,7 @@ pub fn sync_file_in_pieces(path: &Path, name: &str, ratio: f64, timing: &Timing,
 }
 
 fn japanese_lines(path: &Path, name: &str) -> Result<Vec<Line>> {
-    let lines = subs::parse(name, &std::fs::read(path)?)?;
-    if !subs::is_japanese(&lines) {
-        return Err(anyhow!("not Japanese"));
-    }
-    Ok(lines)
+    subs::japanese(subs::parse(name, &std::fs::read(path)?)?).ok_or_else(|| anyhow!("not Japanese"))
 }
 
 fn fit_of(synced: &sync::Synced, lines: &[Line], made_for: bool) -> matching::Fit {
@@ -2209,7 +2304,7 @@ fn screened(file: &jimaku::Local) -> Option<std::sync::Arc<Vec<(f64, f64)>>> {
     let spans = std::fs::read(&file.path)
         .ok()
         .and_then(|bytes| subs::parse(&file.name, &bytes).ok())
-        .filter(|lines| subs::is_japanese(lines))
+        .and_then(subs::japanese)
         .map(|lines| std::sync::Arc::new(lines.iter().filter(|l| !l.sign).map(|l| (l.start, l.end)).collect::<Vec<_>>()));
     if let Ok(mut c) = cache.lock() {
         c.insert(file.path.clone(), spans.clone());
@@ -2275,6 +2370,26 @@ pub fn pick_subtitles(files: &[jimaku::Local], pool: &[jimaku::Local], timing: &
     (best, tried)
 }
 
+/// Looks once more for subtitles for the episodes whose kept lines aren't
+/// Japanese: Telly took Chinese subtitles for Japanese ones before (see
+/// `subs::is_japanese`).
+fn drop_other_languages(backend: &Backend) {
+    if backend.db.setting_i64("subs.japanese", 0) >= 1 {
+        return;
+    }
+    for episode in backend.db.all_episodes().unwrap_or_default() {
+        if !matches!(episode.subs_state.as_str(), "synced" | "check" | "manual") {
+            continue;
+        }
+        let lines = read_lines(backend, episode.id);
+        if !lines.is_empty() && !subs::is_japanese(&lines) {
+            let _ = std::fs::remove_file(lines_path(backend, episode.id));
+            let _ = backend.db.set_subs_state(episode.id, "pending", "");
+        }
+    }
+    let _ = backend.db.set_setting("subs.japanese", &serde_json::json!(1));
+}
+
 /// Once OpenRouter has a key, looks once more for subtitles for the episodes
 /// Telly found none for or wasn't sure of, now that it can listen to them.
 fn hear_again(backend: &Backend) {
@@ -2294,7 +2409,7 @@ fn hear_again(backend: &Backend) {
 /// Settles an episode no subtitle file fits: OpenRouter makes its subtitles
 /// when Settings has a key for it; else it has none, and `detail` says why.
 fn no_subtitles(backend: &Backend, episode_id: i64, detail: &str, score: Option<f64>) -> Result<()> {
-    let (state, detail) = if openrouter::chosen(backend).is_some() { ("whisper", "") } else { ("none", detail) };
+    let (state, detail) = if openrouter::chosen(backend).is_some() { ("listen", "") } else { ("none", detail) };
     // Unless you picked a file meanwhile, whose lines stay.
     if backend.db.settle_subs(episode_id, state, detail, "", score, None)? {
         forget_lines(backend, episode_id);
@@ -2313,14 +2428,38 @@ fn forget_lines(backend: &Backend, episode_id: i64) {
     let _ = backend.db.forget_word_score(episode_id);
 }
 
-/// What a model on OpenRouter hears in a few stretches of an episode (see
-/// heard.rs), timed to the episode. Each stretch is a file in the subtitles
-/// folder for a moment.
+/// What a model on OpenRouter, or Kanaria, hears in a few stretches of an
+/// episode (see heard.rs), timed to the episode. For OpenRouter each stretch
+/// is a file in the subtitles folder for a moment.
 /// The stretches are cut from the rip holding the drive's turn (`turn`), and
-/// sent to be heard after it's let go, so the drive isn't held while OpenRouter listens.
-fn listen<T>(backend: &Backend, ffmpeg: &Path, probe: &media::Probe, key: &str, model: &str, episode: &Episode, turn: impl FnOnce() -> T) -> Result<Vec<Vec<Line>>> {
+/// heard after it's let go, so the drive isn't held while they're listened to.
+fn listen<T>(backend: &Backend, ffmpeg: &Path, probe: &media::Probe, listener: &Listener, episode: &Episode, turn: impl FnOnce() -> T) -> Result<Vec<Vec<Line>>> {
     let source = Path::new(&episode.path);
     let track = media::japanese_audio(probe);
+    let (key, model) = match listener {
+        Listener::OpenRouter { key, model } => (key, model),
+        Listener::Kanaria { folder } => {
+            let stretches: Vec<(f64, Vec<i16>)> = {
+                let _turn = turn();
+                heard::stretches(probe.duration)
+                    .into_iter()
+                    .map(|(start, length)| Ok((start, media::read_audio(ffmpeg, source, track, kanaria::RATE, Some(start), Some(length))?)))
+                    .collect::<Result<_>>()?
+            };
+            let kanaria = kanaria::Kanaria::load(folder)?;
+            return Ok(stretches
+                .into_iter()
+                .map(|(start, samples)| {
+                    let mut lines = kanaria.hear(&samples, |_| {});
+                    for line in &mut lines {
+                        line.start += start;
+                        line.end += start;
+                    }
+                    lines
+                })
+                .collect());
+        }
+    };
     std::fs::create_dir_all(backend.dirs.subs())?;
     let piece = backend.dirs.subs().join(format!("{}.stretch.wav", episode.id));
     let api = openrouter::api_address();
@@ -2390,7 +2529,12 @@ fn find_subtitles(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &Path, 
         None => media::probe(ffprobe, rip)?,
     };
     let reading = || {
-        after_the_player(backend, rip, Some(episode));
+        // Waiting for the player gives up the place in the drive's queue meanwhile, so the
+        // episodes it doesn't wait for (the one playing, the one after it) read in the meantime.
+        if player_has_the_drive(backend, rip, Some(episode)) {
+            drop(queued.take());
+            after_the_player(backend, rip, Some(episode));
+        }
         let turn = match queued.take() {
             Some(waiting) => waiting.take(),
             None => drive.take(place),
@@ -2503,13 +2647,13 @@ fn find_subtitles(backend: &Backend, slot: &Mutex<Option<Task>>, ffmpeg: &Path, 
     });
     std::fs::create_dir_all(backend.dirs.subs())?;
     crate::util::write_whole(&tried_path(backend, episode.id), serde_json::to_vec(&tried)?)?;
-    // A doubtful fit, or none: what OpenRouter hears in a few stretches says
+    // A doubtful fit, or none: what OpenRouter or Kanaria hears in a few stretches says
     // whose words these are, and where they're said. If it can't be asked, or
     // what it hears places no file, the timing's own answer stands.
     if best.as_ref().is_none_or(|b| b.synced.score < GOOD_SYNC) {
-        if let Some((key, model)) = openrouter::chosen(backend) {
-            let maker = openrouter::maker(&model);
-            let heard = listen(backend, ffmpeg, &probe, &key, &model, episode, || {
+        if let Some(listener) = listener(backend, &backend.tools()) {
+            let maker = listener.name();
+            let heard = listen(backend, ffmpeg, &probe, &listener, episode, || {
                 let turn = reading();
                 update_task(slot, Some(&format!("{maker} is listening to {} {}", show.title, episode.number)), 0.0);
                 turn
@@ -2560,8 +2704,8 @@ fn describe(s: &sync::Synced) -> String {
 }
 
 /// Uses a subtitle file you picked (or one Telly tried before) for an episode.
-/// One of the Japanese files beside the rip is used as it is, as the first
-/// of them was: nothing of the rip is read, and no sync moves it.
+/// One of the Japanese files beside the rip is used as the first of them
+/// was: nothing of the rip is read (see `keep_beside_file`).
 pub fn use_file(backend: &Backend, episode: &Episode, path: &Path, name: &str) -> Result<()> {
     let own = beside(episode);
     if let Some(file) = own.iter().find(|f| f.path == path) {
@@ -2617,6 +2761,30 @@ mod tests {
         assert!(!plays_next(&episodes, 2, 1) && !plays_next(&episodes, 2, 4));
         // The last episode has none after it.
         assert!(plays_next(&episodes, 4, 4) && !plays_next(&episodes, 4, 1));
+    }
+
+    #[test]
+    fn the_subtitles_of_the_episode_playing_and_the_one_after_it_come_first() {
+        let dir = std::env::temp_dir().join(format!("telly-subs-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = std::sync::Arc::new(Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap());
+        let add = |title: &str| {
+            let episodes = (1..=3).map(|number| crate::db::NewEpisode { number, path: format!("{title} {number}.mkv"), size: 1, duration: 1400.0 }).collect();
+            let folder = dir.join(title);
+            std::fs::create_dir_all(&folder).unwrap();
+            backend.db.add_show(&crate::db::NewShow { folder: folder.to_string_lossy().into_owned(), title: title.into(), episodes, ..Default::default() }).unwrap()
+        };
+        let (a, b) = (add("A"), add("B"));
+        let (a, b) = (backend.db.episodes(a).unwrap(), backend.db.episodes(b).unwrap());
+        // A's first episode is open in the player, part-way.
+        backend.call("tick", serde_json::json!({ "id": a[0].id, "position": 100.0, "playing": false, "rate": 1.0, "subtitles": true, "lines": [], "since": 0 })).unwrap();
+        let library = library(&backend);
+        let subs: Vec<i64> = waiting(&backend, "subs", &library).into_iter().map(|(_, e, _)| e.id).collect();
+        assert_eq!(subs[..3], [a[0].id, a[1].id, b[0].id], "the one playing, the one after it, then B's next");
+        // And in a drive's queue, the one after it comes before B's next.
+        assert!(place(&backend, &a[1]) < place(&backend, &b[0]));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn ep(number: i64, watched: bool, position: f64, played: i64) -> Episode {
@@ -2732,6 +2900,111 @@ mod tests {
         let _ = std::fs::remove_file(timing_path(&backend, episode.id));
         keep_timing(&backend, &episode, &timing(sync::Calibration::NOISY));
         assert!(kept_timing(&backend, &episode).is_none());
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn converting_an_episode_again_stops_its_conversion_and_no_other() {
+        let dir = std::env::temp_dir().join(format!("telly-convert-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Arc::new(Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap());
+        let episodes = (1..=2).map(|n| crate::db::NewEpisode { number: n, path: format!("{n}.mkv"), size: 1, duration: 1400.0 }).collect();
+        let show_id = backend.db.add_show(&crate::db::NewShow { folder: "Show".into(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        let (show, eps) = (backend.db.show(show_id).unwrap().unwrap(), backend.db.episodes(show_id).unwrap());
+        // Episode 1 is being converted when Convert this episode is pressed for episode 2, then for 1.
+        set_task(&backend.jobs.media, Some(task(&show, &eps[0], "Converting")));
+        backend.call("retryMedia", serde_json::json!({ "id": eps[1].id, "force": true })).unwrap();
+        assert!(!backend.jobs.cancel_media.load(Ordering::SeqCst));
+        backend.call("retryMedia", serde_json::json!({ "id": eps[0].id, "force": true })).unwrap();
+        assert!(backend.jobs.cancel_media.load(Ordering::SeqCst));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn half_made_copies_and_pictures_go_when_telly_starts() {
+        let dir = std::env::temp_dir().join(format!("telly-clear-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
+        let show = backend.media_dir().join("1");
+        std::fs::create_dir_all(&show).unwrap();
+        for name in ["2.mp4", "2.jpg", "3.mp4.part", "3.jpg.reading"] {
+            std::fs::write(show.join(name), b"x").unwrap();
+        }
+        clear_parts(&backend);
+        let mut left: Vec<String> = std::fs::read_dir(&show).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["2.jpg", "2.mp4"]);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn choosing_another_copies_folder_moves_only_telly_s_copies() {
+        let dir = std::env::temp_dir().join(format!("telly-move-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (old, new) = (dir.join("Old").join("Show"), dir.join("New").join("Show"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        for rip in [old.join("2.mkv"), new.join("1.mkv"), new.join("2.mkv")] {
+            std::fs::write(rip, b"rip").unwrap();
+        }
+        let backend = Arc::new(Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap());
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let episodes = (1..=2).map(|n| crate::db::NewEpisode { number: n, path: text(&new.join(format!("{n}.mkv"))), size: 3, duration: 1400.0 }).collect();
+        let show = backend.db.add_show(&crate::db::NewShow { folder: text(&new), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        let eps = backend.db.episodes(show).unwrap();
+        // Episode 1 has a copy of Telly's.
+        let copy = copy_path(&backend, show, eps[0].id);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, b"copy").unwrap();
+        backend.db.media_ready(eps[0].id, &text(&copy), 0, 0).unwrap();
+        // Episode 2 plays straight from its rip, but was got ready from where the rip was before a
+        // relink (the library copied to a new drive, so the old rip is still there).
+        backend.db.media_ready(eps[1].id, &text(&old.join("2.mkv")), 0, 0).unwrap();
+        backend.call("setMediaFolder", serde_json::json!({ "folder": text(&dir.join("Copies")) })).unwrap();
+        let waited = std::time::Instant::now();
+        while !backend.call("events", serde_json::json!({})).unwrap().as_array().unwrap().iter().any(|e| e["title"].as_str().is_some_and(|t| t.contains("opies"))) {
+            assert!(waited.elapsed() < Duration::from_secs(10), "the copies never finished moving");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The copy moved; the rip didn't.
+        let moved = copy_path(&backend, show, eps[0].id);
+        assert!(moved.is_file() && !copy.exists());
+        assert_eq!(backend.db.episode(eps[0].id).unwrap().unwrap().play_path, text(&moved));
+        assert!(old.join("2.mkv").is_file());
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Kanaria makes an episode's subtitles, when TELLY_KANARIA_DIR has its
+    /// files and TELLY_KANARIA_CLIP is a rip with Japanese speech (ffmpeg on PATH).
+    #[test]
+    fn kanaria_makes_subtitles_for_an_episode() {
+        let (Some(folder), Some(clip)) = (std::env::var_os("TELLY_KANARIA_DIR"), std::env::var_os("TELLY_KANARIA_CLIP")) else { return };
+        let dir = std::env::temp_dir().join(format!("telly-kanaria-made-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
+        let episodes = vec![crate::db::NewEpisode { number: 1, path: clip.to_string_lossy().into_owned(), size: 1, duration: 1400.0 }];
+        let show = backend.db.add_show(&crate::db::NewShow { folder: "Show".into(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        let episode = backend.db.episodes(show).unwrap().remove(0);
+        backend.db.queue_listening(None, Some(episode.id)).unwrap();
+        assert!(backend.db.claim_listening(episode.id, "Kanaria is listening").unwrap());
+        let found = crate::tools::find_files(&dir, &dir, "");
+        let slot = Mutex::new(None);
+        let started = Instant::now();
+        kanaria_subtitles(&backend, &slot, &found.ffmpeg.unwrap(), &found.ffprobe.unwrap(), Path::new(&folder), &episode).unwrap();
+        println!("made in {:?}", started.elapsed());
+        let episode = backend.db.episode(episode.id).unwrap().unwrap();
+        assert_eq!((episode.subs_state.as_str(), episode.subs_detail.as_str(), episode.subs_file.as_str()), ("synced", "Made by Kanaria (machine-made)", "Kanaria"));
+        let lines = read_lines(&backend, episode.id);
+        for line in &lines {
+            println!("{:8.2} {:8.2}  {}", line.start, line.end, line.text);
+        }
+        assert!(!lines.is_empty());
+        assert!(lines.iter().all(|l| l.start < l.end && l.text.chars().count() <= 32));
+        assert!(lines.windows(2).all(|w| w[0].end <= w[1].start + 1e-6));
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2878,20 +3151,42 @@ mod tests {
     }
 
     #[test]
+    fn an_episode_whose_drive_goes_while_it_s_read_waits_for_the_drive() {
+        let dir = std::env::temp_dir().join(format!("telly-drive-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
+        let add = |folder: std::path::PathBuf| {
+            let episodes = vec![crate::db::NewEpisode { number: 1, path: folder.join("Show - 01.mkv").to_string_lossy().into_owned(), size: 1, duration: 1400.0 }];
+            let id = backend.db.add_show(&crate::db::NewShow { folder: folder.to_string_lossy().into_owned(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+            (backend.db.show(id).unwrap().unwrap(), backend.db.episodes(id).unwrap().remove(0))
+        };
+        std::fs::create_dir_all(dir.join("Here")).unwrap();
+        let (here, away) = (add(dir.join("Here")), add(dir.join("Unplugged")));
+        let error = anyhow!("ffmpeg stopped: Input/output error");
+        media_failed(&backend, &here.0, &here.1, &error);
+        media_failed(&backend, &away.0, &away.1, &error);
+        let state = |id: i64| backend.db.episode(id).unwrap().unwrap().media_state;
+        // Its folder there, the rip itself is at fault; gone with its drive, the episode waits for it.
+        assert_eq!((state(here.1.id).as_str(), state(away.1.id).as_str()), ("failed", "pending"));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_show_whose_folder_isn_t_there_is_left_as_it_is() {
         let dir = std::env::temp_dir().join(format!("telly-unplugged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let open = || Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
         let backend = open();
-        // A show on a drive that's unplugged: episodes still to get ready, one queued for Whisper, one ready but behind.
+        // A show on a drive that's unplugged: episodes still to get ready, one queued to have subtitles made, one ready but behind.
         let unplugged = dir.join("unplugged");
         let episodes = (1..=4).map(|number| crate::db::NewEpisode { number, path: unplugged.join(format!("{number}.mkv")).to_string_lossy().into_owned(), size: 1, duration: 1400.0 }).collect();
         let away = backend.db.add_show(&crate::db::NewShow { folder: unplugged.to_string_lossy().into_owned(), title: "Away".into(), episodes, ..Default::default() }).unwrap();
         let eps = backend.db.episodes(away).unwrap();
-        backend.db.queue_whisper(None, Some(eps[1].id)).unwrap();
+        backend.db.queue_listening(None, Some(eps[1].id)).unwrap();
         backend.db.media_ready(eps[2].id, &eps[2].path, 0, 0).unwrap();
         backend.db.set_subs(eps[2].id, "synced", "", "", None, None).unwrap();
-        let kinds = ["media", "probe", "subs", "whisper", "catch up"];
+        let kinds = ["media", "probe", "subs", "listen", "catch up"];
         let waiting_for = |backend: &Backend, kind: &str| -> Vec<i64> {
             let library = library(backend);
             waiting(backend, kind, &library).into_iter().map(|(_, e, _)| e.id).collect()
@@ -3017,6 +3312,37 @@ mod tests {
     }
 
     #[test]
+    fn a_show_you_ve_finished_isn_t_converted_again() {
+        let dir = std::env::temp_dir().join(format!("telly-finished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backend = std::sync::Arc::new(Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap());
+        let add = |title: &str, count: i64| {
+            let episodes = (1..=count).map(|number| crate::db::NewEpisode { number, path: format!("{title} {number}.mkv"), size: 1, duration: 1400.0 }).collect();
+            let folder = dir.join(title);
+            std::fs::create_dir_all(&folder).unwrap();
+            backend.db.add_show(&crate::db::NewShow { folder: folder.to_string_lossy().into_owned(), title: title.into(), episodes, ..Default::default() }).unwrap()
+        };
+        let (_, finished) = (add("Started", 12), add("Finished", 12));
+        // Watched to its end, last of all, and its copies let go (Free up space): every episode of it waits for its video.
+        for e in backend.db.episodes(finished).unwrap() {
+            backend.db.set_watched(e.id, true).unwrap();
+        }
+        backend.db.touch_show(finished).unwrap();
+        let listed = |kind: &str| -> Vec<(String, i64)> {
+            let library = library(&backend);
+            waiting(&backend, kind, &library).into_iter().map(|(s, e, _)| (s.title.clone(), e.number)).collect()
+        };
+        let media = listed("media");
+        assert_eq!(media.len(), 11, "the next and the 10 after it of the show not started");
+        assert!(media.iter().all(|(title, _)| title == "Started"), "{media:?}");
+        // Its subtitles come after every other show's, as watched episodes' do.
+        let subs = listed("subs");
+        assert!(subs[..12].iter().all(|(title, _)| title == "Started"), "{subs:?}");
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_japanese_file_beside_the_rip_is_used_as_it_is() {
         let dir = std::env::temp_dir().join(format!("telly-own-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3059,6 +3385,69 @@ mod tests {
         let tried = read_tried(&backend, ids[0]);
         assert_eq!(tried.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Show - 01.ja.srt", "Show - 01.srt"]);
         assert!(tried.iter().all(|t| t.beside));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_beside_the_rip_timed_to_a_broadcast_is_moved_once_the_rip_s_english_lines_are_kept() {
+        let dir = std::env::temp_dir().join(format!("telly-own-timed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rips = dir.join("rips");
+        std::fs::create_dir_all(&rips).unwrap();
+        // Where the rip's lines are, as its English subtitles have them.
+        let mut seed = 7u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut spans = Vec::new();
+        let mut t = 5.0;
+        while t < 1320.0 {
+            let len = 0.8 + unit() * 2.7;
+            spans.push((t, t + len));
+            t += len + 0.3 + unit() * 4.0;
+            // The talk pauses where the broadcast had its ads.
+            if (660.0..680.0).contains(&t) {
+                t = 680.0;
+            }
+        }
+        let srt = |late: &dyn Fn(f64) -> f64| -> String {
+            let ts = |x: f64| format!("{:02}:{:02}:{:02},{:03}", (x / 3600.0) as u64, (x % 3600.0 / 60.0) as u64, (x % 60.0) as u64, ((x * 1000.0).round() as u64) % 1000);
+            spans.iter().enumerate().map(|(i, &(s, e))| format!("{}\n{} --> {}\nそこは魔法の世界。\n\n", i + 1, ts(s + late(s)), ts(e + late(s)))).collect()
+        };
+        // Episode 1's file was timed to a broadcast: 100 s of ads before it, 90 more halfway.
+        std::fs::write(rips.join("Show - 01.ja.srt"), srt(&|s| if s < 670.0 { 100.0 } else { 190.0 })).unwrap();
+        // Episode 2's is in time, its lines starting 0.3 s after the English ones.
+        std::fs::write(rips.join("Show - 02.ja.srt"), srt(&|_| 0.3)).unwrap();
+        let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
+        let episodes = (1..=2).map(|number| crate::db::NewEpisode { number, path: rips.join(format!("Show - 0{number}.mkv")).to_string_lossy().into_owned(), size: 1, duration: 1400.0 }).collect();
+        let show = backend.db.add_show(&crate::db::NewShow { folder: rips.to_string_lossy().into_owned(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        let ids: Vec<i64> = backend.db.episodes(show).unwrap().iter().map(|e| e.id).collect();
+        // Before the rips' English lines are kept, the files are used as they are.
+        keep_own_files(&backend);
+        let told = |id: i64| backend.db.episode(id).unwrap().unwrap();
+        assert_eq!(told(ids[0]).subs_detail, "beside the rip · as it is");
+        assert!((read_lines(&backend, ids[0])[0].start - (spans[0].0 + 100.0)).abs() < 1e-9);
+        // Once they're kept, the broadcast's file is put where the rip's lines are.
+        let english: Vec<Line> = spans.iter().map(|&(start, end)| Line { start, end, text: "It's a world of magic.".into(), ruby: Vec::new(), speaker: String::new(), sign: false }).collect();
+        for id in &ids {
+            std::fs::write(translation_path(&backend, *id), serde_json::to_vec(&english).unwrap()).unwrap();
+            time_beside(&backend, &told(*id));
+        }
+        let moved = told(ids[0]);
+        assert_eq!(moved.subs_file, "Show - 01.ja.srt");
+        assert!(moved.subs_detail.ends_with("matched to the rip’s English subtitles · your file beside the rip"), "{}", moved.subs_detail);
+        assert!(moved.subs_score.unwrap() >= GOOD_SYNC);
+        // Each line lands where the rip has it.
+        let mut starts: Vec<f64> = read_lines(&backend, ids[0]).iter().map(|l| l.start).collect();
+        starts.sort_by(|a, b| a.total_cmp(b));
+        let out = spans.iter().filter(|&&(s, _)| !starts.iter().any(|t| (t - s).abs() < 0.3)).count();
+        assert_eq!(out, 0, "of {} lines", spans.len());
+        assert!(read_tried(&backend, ids[0]).iter().all(|t| !t.beside));
+        // The file in time stays as it is.
+        assert_eq!(told(ids[1]).subs_detail, "beside the rip · as it is");
+        assert!((read_lines(&backend, ids[1])[0].start - (spans[0].0 + 0.3)).abs() < 1e-9);
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3262,6 +3651,34 @@ mod tests {
     }
 
     #[test]
+    fn chinese_subtitles_kept_as_japanese_give_way_to_the_japanese_file() {
+        let dir = std::env::temp_dir().join(format!("telly-chinese-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rips = dir.join("rips");
+        std::fs::create_dir_all(&rips).unwrap();
+        let japanese = "1\n00:00:01,000 --> 00:00:03,000\nそこは魔法の世界。\n\n2\n00:00:04,000 --> 00:00:06,000\n彼らは魔道士と呼ばれる。\n";
+        let chinese = "1\n00:00:01,000 --> 00:00:03,000\n那是魔法的世界。\n\n2\n00:00:04,000 --> 00:00:06,000\n他們被稱為魔導士。\n";
+        for (name, text) in [("Show - 01.cht.srt", chinese), ("Show - 01.jpn.srt", japanese), ("Show - 02.cht.srt", chinese), ("Show - 03.jpn.srt", japanese)] {
+            std::fs::write(rips.join(name), text).unwrap();
+        }
+        let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
+        let episodes = (1..=3).map(|number| crate::db::NewEpisode { number, path: rips.join(format!("Show - 0{number}.mkv")).to_string_lossy().into_owned(), size: 1, duration: 1400.0 }).collect();
+        let show = backend.db.add_show(&crate::db::NewShow { folder: rips.to_string_lossy().into_owned(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        // What Telly kept before it told Chinese from Japanese.
+        for (episode, (name, text)) in backend.db.episodes(show).unwrap().iter().zip([("Show - 01.cht.srt", chinese), ("Show - 02.cht.srt", chinese), ("Show - 03.jpn.srt", japanese)]) {
+            write_lines(&backend, episode.id, &subs::parse(name, text.as_bytes()).unwrap()).unwrap();
+            backend.db.set_subs(episode.id, "synced", &format!("beside the rip · {AS_IT_IS}"), name, None, Some(0)).unwrap();
+        }
+        drop_other_languages(&backend);
+        keep_own_files(&backend);
+        let after = backend.db.episodes(show).unwrap();
+        let told: Vec<(&str, &str)> = after.iter().map(|e| (e.subs_state.as_str(), read_lines(&backend, e.id).first().map_or("", |l| if l.text == "そこは魔法の世界。" { "Japanese" } else { "Chinese" }))).collect();
+        assert_eq!(told, [("synced", "Japanese"), ("pending", ""), ("synced", "Japanese")]);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn finds_the_japanese_subtitles_beside_a_rip() {
         let folder = std::env::temp_dir().join(format!("telly-beside-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
@@ -3306,7 +3723,7 @@ mod tests {
     }
 
     #[test]
-    fn whisper_s_repeats_are_dropped() {
+    fn whisper_large_v3_s_repeats_are_dropped() {
         let line = |start: f64, text: &str| Line { start, end: start + 2.0, text: text.into(), ruby: vec![], speaker: String::new(), sign: false };
         let lines = vec![
             line(0.0, "そこは魔法の世界。"),

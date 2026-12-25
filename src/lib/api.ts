@@ -50,6 +50,16 @@ export function mediaUrl(path: string): string {
 
 export function errorText(e: unknown): string {
   if (e instanceof Error) return e.message;
+  // What the phone's own commands (TellyPlugin.kt) fail with comes as { message, code }, not as text.
+  if (typeof e === "object" && e !== null) {
+    const message = (e as { message?: unknown }).message;
+    if (typeof message === "string" && message) return message;
+    try {
+      return JSON.stringify(e);
+    } catch {
+      // As it is, then.
+    }
+  }
   return String(e);
 }
 
@@ -215,7 +225,7 @@ export interface Episode {
   position: number;
   watchedAt: number | null;
   lastPlayedAt: number | null;
-  subsState: "pending" | "working" | "synced" | "check" | "none" | "nokey" | "failed" | "manual" | "whisper";
+  subsState: "pending" | "working" | "synced" | "check" | "none" | "nokey" | "failed" | "manual" | "listen";
   subsDetail: string;
   subsFile: string;
   subsScore: number | null;
@@ -242,9 +252,8 @@ export interface StatsDay {
   cards: number;
   /** The shows played. */
   shows: number[];
-  /** Uses of words in the episodes played, and how many are of known words (their shares as they are now). */
-  uses: number;
-  known: number;
+  /** The episodes played whose words are counted, as "show:number" (their shares are `Stats.scores`). */
+  played: string[];
 }
 
 export interface Stats {
@@ -253,6 +262,8 @@ export interface Stats {
   words: { day: string; n: number }[];
   /** Uses of words in the whole library, and how many are of known words. */
   library: { uses: number; known: number };
+  /** Each episode played (as `StatsDay.played` names it): its uses of words, and how many are of known words, as they are now. */
+  scores: Record<string, [number, number]>;
   /** The finished shows' cards, by show ID: one you've removed from the library as it was, marked `removed`. */
   shows: Record<string, ShowCard & { removed?: boolean }>;
   /** Each finish and full rewatch, oldest first, in Unix milliseconds. */
@@ -277,11 +288,11 @@ export interface ShowView {
   /** First completion and full rewatches, newest first, in Unix milliseconds. */
   completion: { finishedAt: number | null; rewatches: number[] };
   /**
-   * Whether subtitles can be made (by a model on OpenRouter, or whisper.cpp
-   * here with a model), whether whisper.cpp only lacks its model, and who
-   * makes them: "MAI-Transcribe", "ElevenLabs" or "Whisper".
+   * Whether subtitles can be made (by a model on OpenRouter, or Kanaria
+   * here), whether Kanaria is still to be downloaded for it, and who makes
+   * them: "MAI-Transcribe", "ElevenLabs", "Whisper" (on OpenRouter) or "Kanaria".
    */
-  whisper: { ready: boolean; needsModel: boolean; maker: string };
+  making: { ready: boolean; needsModel: boolean; maker: string };
   /** Why episodes have no share of known words ("" when they do, or it's being worked out). */
   wordsError: string;
   /** Its rips that aren't where Telly has them, for Find its folder… (null when they all are). */
@@ -822,8 +833,8 @@ export interface Tools {
   version: string;
   encoder: string;
   canClip: boolean;
-  whisper: string | null;
-  whisperModel: string | null;
+  /** Kanaria's folder, once it's downloaded. */
+  kanaria: string | null;
 }
 
 export interface Status {

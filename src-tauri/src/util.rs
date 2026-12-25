@@ -23,7 +23,7 @@ pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-/// A command for a helper program (ffmpeg, ffprobe, whisper) that never opens
+/// A command for a helper program (ffmpeg, ffprobe) that never opens
 /// a console window of its own.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
@@ -41,8 +41,6 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 pub const QUICK: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 /// The longest it gets to read a rip from end to end: a film off a slow hard drive takes minutes.
 pub const WHOLE_RIP: std::time::Duration = std::time::Duration::from_secs(90 * 60);
-/// The longest whisper.cpp gets to hear an episode with its biggest model on a slow processor.
-pub const LISTENING: std::time::Duration = std::time::Duration::from_secs(8 * 60 * 60);
 
 /// Running a helper program to its end, for no longer than a limit. A read of
 /// a rip on a share that stopped answering, or an ffmpeg that hangs on a

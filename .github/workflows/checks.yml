@@ -42,7 +42,53 @@ jobs:
       - run: mkdir build
         shell: bash
 
+      # sherpa-onnx's DLLs and import libraries (Kanaria runs in them), fetched for each run: left
+      # to its build, they'd land in target/, where the Rust cache keeps the folder but not the
+      # .lib, and linking then fails.
+      - name: sherpa-onnx's libraries
+        shell: bash
+        run: |
+          cd "$(cygpath -u "$RUNNER_TEMP")"
+          curl -fsSL https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib.tar.bz2 | tar xj
+          ls sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib/lib/sherpa-onnx-c-api.lib
+          echo "SHERPA_ONNX_LIB_DIR=$RUNNER_TEMP/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib/lib" >> "$GITHUB_ENV"
+
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked --no-run
+
+      # Kanaria runs in sherpa-onnx's DLLs, which its build puts in target/debug. The tests run
+      # from target/debug/deps, and Windows looks in System32 (which has an older onnxruntime.dll
+      # of its own) before PATH, so they go beside the tests too.
+      - name: sherpa-onnx's DLLs beside the tests
+        shell: bash
+        run: cp src-tauri/target/debug/onnxruntime*.dll src-tauri/target/debug/sherpa-onnx-*.dll src-tauri/target/debug/deps/
+
+      # Kanaria's model and a clip of Japanese speech, so a test hears it (kanaria.rs).
+      - uses: actions/cache@v6
+        id: kanaria
+        with:
+          path: ${{ runner.temp }}/kanaria
+          key: kanaria-v1.0
+
+      - name: Kanaria's model
+        if: steps.kanaria.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/kanaria"
+          for f in encoder.q8.onnx decoder.onnx joiner.onnx tokens.txt; do
+            curl -fsSL -o "$RUNNER_TEMP/kanaria/$f" "https://huggingface.co/Parakeet-Inc/kanaria/resolve/v1.0/onnx/v1_0/$f"
+          done
+          curl -fsSL -o "$RUNNER_TEMP/kanaria/1.wav" https://huggingface.co/csukuangfj/reazonspeech-k2-v2/resolve/main/test_wavs/1.wav
+
       - run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+        env:
+          TELLY_KANARIA_DIR: ${{ runner.temp }}/kanaria
+          TELLY_KANARIA_WAV: ${{ runner.temp }}/kanaria/1.wav
+
+      # What Kanaria heard, for the log.
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked kanaria_hears -- --nocapture
+        env:
+          TELLY_KANARIA_DIR: ${{ runner.temp }}/kanaria
+          TELLY_KANARIA_WAV: ${{ runner.temp }}/kanaria/1.wav
 
       # The measuring examples aren't run, but they should still build.
       - run: cargo check --manifest-path src-tauri/Cargo.toml --examples --locked

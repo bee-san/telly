@@ -47,7 +47,9 @@
 //! set), downloads.adapter (the connection's name; empty for any),
 //! downloads.keepFree (GB; 1 unless set), downloads.used (Telly has downloaded something, so it starts the client
 //! when it opens), downloads.unfinished (the info hashes of the downloads
-//! that weren't finished at the last look) and downloads.entries (the AniList
+//! that weren't finished at the last look), downloads.finished (those that
+//! were: the client says one it stopped on an error since isn't, though it
+//! is) and downloads.entries (the AniList
 //! entry of each new show's download, by its folder, until it's added) and
 //! downloads.left (the files of downloads removed before they finished).
 //!
@@ -138,6 +140,9 @@ pub struct Torrent {
     /// How many of its files are finished, and how many it has.
     pub files_done: usize,
     pub files: usize,
+    /// Finished, though it may have stopped on an error since (seeding, its drive unplugged).
+    #[serde(skip)]
+    pub finished: bool,
 }
 
 /// A folder of finished downloads that isn't a show in the library yet.
@@ -453,25 +458,52 @@ fn files_in(torrent: &[u8]) -> Result<Vec<String>> {
     Ok(info.iter_file_details().filter(|f| !f.attrs().padding).map(|f| f.filename.to_vec().join("/")).collect())
 }
 
-/// The files Telly's downloads write, and those of a download removed before it finished, as `key` writes their paths.
-fn own_files(backend: &Backend, session: &Session) -> HashSet<String> {
-    let mut own: HashSet<String> = session.with_torrents(|all| {
-        all.flat_map(|(_, handle)| {
+/// Each download in the client: its info hash, and its files as `key` writes their paths.
+fn downloads_files(session: &Session) -> Vec<(String, Vec<String>)> {
+    session.with_torrents(|all| {
+        all.map(|(_, handle)| {
             let folder = handle.output_folder().to_path_buf();
-            handle.with_metadata(|m| m.file_infos.iter().map(|f| key(&folder.join(&f.relative_filename).to_string_lossy())).collect::<Vec<_>>()).unwrap_or_default()
+            let files = handle.with_metadata(|m| m.file_infos.iter().map(|f| key(&folder.join(&f.relative_filename).to_string_lossy())).collect::<Vec<_>>()).unwrap_or_default();
+            (handle.info_hash().as_string(), files)
         })
         .collect()
-    });
-    own.extend(left(backend));
+    })
+}
+
+/// The files a release (its info hash `hash`) may be written over: its own,
+/// when it's being downloaded already (`downloads`, as `downloads_files` lists
+/// them), and those of a download removed before it finished (`left`). Another
+/// release's files are yours, finished or not, though Telly downloaded them.
+fn own_files(downloads: &[(String, Vec<String>)], hash: Option<&str>, left: Vec<String>) -> HashSet<String> {
+    let mut own: HashSet<String> = downloads.iter().filter(|(of, _)| Some(of.as_str()) == hash).flat_map(|(_, files)| files.iter().cloned()).collect();
+    own.extend(left);
     own
 }
 
 /// The files of downloads removed before they finished, as `key` writes their paths: a release downloaded again carries on with them.
 fn left(backend: &Backend) -> Vec<String> {
-    backend.db.setting(LEFT).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    let left: Vec<String> = backend.db.setting(LEFT).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    let yours = library_rips(backend);
+    left.into_iter().filter(|f| !yours.contains(f)).collect()
+}
+
+/// Every episode's rip in the library, as `key` writes their paths. None is a
+/// file a download left half there: a half-written episode isn't added, though
+/// a download removed while the client checked its files (as after a restart)
+/// counted them all as unfinished.
+fn library_rips(backend: &Backend) -> HashSet<String> {
+    backend.db.all_episodes().map(|all| all.iter().map(|e| key(&e.path)).collect()).unwrap_or_default()
 }
 
 const LEFT: &str = "downloads.left";
+
+/// The info hashes of the downloads finished at the last look.
+const FINISHED: &str = "downloads.finished";
+
+/// The downloads finished at the last look, by their info hashes.
+fn seen_finished(backend: &Backend) -> HashSet<String> {
+    serde_json::from_value(backend.db.setting(FINISHED).ok().flatten().unwrap_or_default()).unwrap_or_default()
+}
 
 /// The first of a release's `files` that's in `folder` already and isn't a
 /// download's `own`: a rip, an extra or a subtitle file of yours, which the
@@ -481,6 +513,15 @@ fn over_a_file<'a>(folder: &str, files: &'a [String], own: &HashSet<String>) -> 
         let path = Path::new(folder).join(f);
         path.symlink_metadata().is_ok() && !own.contains(&key(&path.to_string_lossy()))
     })
+}
+
+/// Whether another download goes in `folder`: one in the client (but `id`),
+/// or one still finding its files (but `hash`). Download all puts each
+/// episode's there.
+fn others_in(backend: &Backend, session: &Session, folder: &str, id: Option<usize>, hash: Option<&str>) -> bool {
+    let mine = key(folder);
+    session.with_torrents(|mut all| Iterator::any(&mut all, |(other, handle)| Some(other) != id && key(&handle.output_folder().to_string_lossy()) == mine))
+        || backend.downloads.finding.lock().is_ok_and(|finding| finding.iter().any(|f| Some(f.hash.as_str()) != hash && key(&f.folder) == mine))
 }
 
 /// What Processing says of a magnet link nobody answered for.
@@ -609,7 +650,7 @@ pub fn add(backend: &Arc<Backend>, magnet: &str, torrent: &str, title: &str, sho
     let folder = to.folder.clone();
     let session = session(backend)?;
     // The client writes a release's files over any of the same name there: never over what's yours.
-    let own = own_files(backend, &session);
+    let own = own_files(&downloads_files(&session), magnet_hash(magnet).as_deref(), left(backend));
     if let Some(file) = files.as_deref().and_then(|files| over_a_file(&folder, files, &own)) {
         return Err(would_write_over(file, &folder));
     }
@@ -634,10 +675,20 @@ pub fn add(backend: &Arc<Backend>, magnet: &str, torrent: &str, title: &str, sho
     match fetched {
         Ok(bytes) => {
             let options = options(false);
-            let added = run(async move { session.add_torrent(AddTorrent::from_bytes(bytes), Some(options)).await.map(|r| matches!(r, AddTorrentResponse::Added(..))) })?
-                .context("Telly couldn’t start the download")?;
-            if !added {
-                return Err(anyhow!("Telly is downloading this one already"));
+            let client = session.clone();
+            let added = run(async move { client.add_torrent(AddTorrent::from_bytes(bytes), Some(options)).await.map(|r| matches!(r, AddTorrentResponse::Added(..))) })
+                .and_then(|added| added.context("Telly couldn’t start the download"));
+            let failed = match added {
+                Ok(true) => None,
+                Ok(false) => Some(anyhow!("Telly is downloading this one already")),
+                Err(e) => Some(e),
+            };
+            if let Some(e) = failed {
+                // It didn't start: the folder isn't going to be the show, unless another download goes in it.
+                if !others_in(backend, &session, &folder, None, None) {
+                    set_entry(backend, &folder, None)?;
+                }
+                return Err(e);
             }
         }
         // The magnet link's list of files comes from the people sharing it, which can take a while.
@@ -664,6 +715,10 @@ pub fn add(backend: &Arc<Backend>, magnet: &str, torrent: &str, title: &str, sho
                     Ok(_) => Ok(()),
                     Err(e) => Err(found_none(e)),
                 };
+                // It didn't start: the folder isn't going to be the show, unless another download goes in it.
+                if added.is_err() && !others_in(&backend, &session, &folder, None, Some(&hash)) {
+                    let _ = set_entry(&backend, &folder, None);
+                }
                 if let Ok(mut finding) = backend.downloads.finding.lock() {
                     match added {
                         Ok(_) => finding.retain(|f| f.hash != hash),
@@ -699,18 +754,21 @@ pub fn pause(backend: &Backend, id: usize, paused: bool) -> Result<()> {
 pub fn remove(backend: &Backend, id: usize) -> Result<()> {
     let session = session(backend)?;
     let folder = session.get(id.into()).map(|handle| handle.output_folder().to_string_lossy().into_owned());
+    // Whether another download goes in its folder too (Download all puts each episode's there).
+    let shared = folder.as_ref().is_some_and(|folder| others_in(backend, &session, folder, Some(id), None));
     // What it leaves half there is still a download's: the release downloaded again carries on with it.
     if let Some(handle) = session.get(id.into()) {
         let mut kept = left(backend);
-        kept.extend(torrent_now(id, &handle).1);
-        kept.retain(|f| Path::new(f).symlink_metadata().is_ok());
+        kept.extend(torrent_now(id, &handle, seen_finished(backend).contains(&handle.info_hash().as_string())).1);
+        let yours = library_rips(backend);
+        kept.retain(|f| Path::new(f).symlink_metadata().is_ok() && !yours.contains(f));
         kept.sort();
         kept.dedup();
         backend.db.set_setting(LEFT, &json!(kept))?;
     }
     run(async move { session.delete(id.into(), false).await })??;
-    // A new show's download that's gone has no show to become.
-    if let Some(folder) = folder {
+    // A new show's download that's gone has no show to become, unless the others going in its folder still do.
+    if let Some(folder) = folder.filter(|_| !shared) {
         set_entry(backend, &folder, None)?;
     }
     backend.downloads.poke();
@@ -718,7 +776,8 @@ pub fn remove(backend: &Backend, id: usize) -> Result<()> {
 }
 
 /// One download as it is now, and its files that aren't finished.
-fn torrent_now(id: usize, handle: &ManagedTorrent) -> (Torrent, Vec<String>) {
+/// `had_finished`: the download was finished at a look before this one.
+fn torrent_now(id: usize, handle: &ManagedTorrent, had_finished: bool) -> (Torrent, Vec<String>) {
     let stats = handle.stats();
     let folder = handle.output_folder().to_string_lossy().into_owned();
     let files: Vec<(PathBuf, u64, bool)> = handle
@@ -727,11 +786,14 @@ fn torrent_now(id: usize, handle: &ManagedTorrent) -> (Torrent, Vec<String>) {
     let real: Vec<(usize, &(PathBuf, u64, bool))> = files.iter().enumerate().filter(|(_, f)| !f.2).collect();
     let checking = matches!(stats.state, TorrentStatsState::Initializing { .. });
     let have = |i: usize| stats.file_progress.get(i).copied();
-    let finished_file = |i: usize, len: u64| stats.finished || have(i).is_some_and(|h| h >= len);
+    // The client says a download it stopped on an error isn't finished, finished or not.
+    let error = matches!(stats.state, TorrentStatsState::Error);
+    let finished = stats.finished || (error && had_finished);
+    let finished_file = |i: usize, len: u64| finished || have(i).is_some_and(|h| h >= len);
     // While it checks what's on disk, none of its files counts as finished; nor
     // while it's stopped on an error (the client then says nothing of each file),
     // unless it had finished: a half-written episode isn't added.
-    let stopped = matches!(stats.state, TorrentStatsState::Error) && !stats.finished;
+    let stopped = error && !finished;
     let unfinished: Vec<String> = real
         .iter()
         .filter(|(i, f)| checking || stopped || !finished_file(*i, f.1))
@@ -764,6 +826,7 @@ fn torrent_now(id: usize, handle: &ManagedTorrent) -> (Torrent, Vec<String>) {
         show: None,
         files_done,
         files: real.len(),
+        finished,
     };
     (torrent, unfinished)
 }
@@ -814,9 +877,10 @@ pub fn look(backend: &Arc<Backend>) -> Result<()> {
     }
     let shows = backend.db.shows()?;
     let mut unfinished = HashSet::new();
+    let had_finished = seen_finished(backend);
     let mut torrents: Vec<Torrent> = session.with_torrents(|all| {
         all.map(|(id, handle)| {
-            let (torrent, files) = torrent_now(id, handle);
+            let (torrent, files) = torrent_now(id, handle, had_finished.contains(&handle.info_hash().as_string()));
             (torrent, files)
         })
         .collect::<Vec<_>>()
@@ -848,6 +912,7 @@ pub fn look(backend: &Arc<Backend>) -> Result<()> {
             show: None,
             files_done: 0,
             files: 0,
+            finished: false,
         })
         .collect();
     torrents.splice(0..0, found);
@@ -865,7 +930,7 @@ pub fn look(backend: &Arc<Backend>) -> Result<()> {
             // A new show that wasn't added when Telly closed is tried again as it opens.
             if t.files_done > before || (!seen.looked && t.files_done > 0) {
                 if let Some((folder, entry)) = waiting.iter().find(|(f, _)| key(f) == key(&t.folder)) {
-                    new_shows.push((folder.clone(), *entry, t.state == "done"));
+                    new_shows.push((folder.clone(), *entry, t.finished));
                 }
             }
             if seen.looked && t.files_done > before {
@@ -875,10 +940,16 @@ pub fn look(backend: &Arc<Backend>) -> Result<()> {
             }
         }
         seen.done = torrents.iter().map(|t| (t.hash.clone(), t.files_done)).collect();
-        let going: Vec<&str> = torrents.iter().filter(|t| t.id.is_some() && t.state != "done").map(|t| t.hash.as_str()).collect();
-        let before: Vec<&str> = seen.torrents.iter().filter(|t| t.id.is_some() && t.state != "done").map(|t| t.hash.as_str()).collect();
+        let going: Vec<&str> = torrents.iter().filter(|t| t.id.is_some() && !t.finished).map(|t| t.hash.as_str()).collect();
+        let before: Vec<&str> = seen.torrents.iter().filter(|t| t.id.is_some() && !t.finished).map(|t| t.hash.as_str()).collect();
         if going != before || !seen.looked {
             backend.db.set_setting("downloads.unfinished", &json!(going))?;
+        }
+        // One checking its files as Telly opens was finished as it closed, and still is, though the client can't say yet.
+        let finished: HashSet<String> =
+            torrents.iter().filter(|t| t.id.is_some() && (t.finished || (t.state == "checking" && had_finished.contains(&t.hash)))).map(|t| t.hash.clone()).collect();
+        if finished != had_finished {
+            backend.db.set_setting(FINISHED, &json!(finished))?;
         }
         seen.torrents = torrents;
         seen.unfinished = unfinished;
@@ -939,7 +1010,7 @@ pub fn start(backend: Arc<Backend>) {
 /// folder is the downloader's to add from (`look`), not a library's.
 pub fn going_in(backend: &Backend, folder: &str) -> bool {
     let overlaps = |other: &str| inside(other, folder) || inside(folder, other);
-    let downloading = backend.downloads.seen.lock().is_ok_and(|seen| seen.torrents.iter().any(|t| t.state != "done" && overlaps(&t.folder)));
+    let downloading = backend.downloads.seen.lock().is_ok_and(|seen| seen.torrents.iter().any(|t| !t.finished && overlaps(&t.folder)));
     downloading || entries(backend).iter().any(|(waiting, _)| overlaps(waiting))
 }
 
@@ -955,7 +1026,7 @@ pub fn offers(backend: &Backend) -> Vec<Offer> {
     let adds_itself = |t: &Torrent| waiting.iter().any(|(f, _)| key(f) == key(&t.folder));
     let mut offers: Vec<Offer> = Vec::new();
     for t in seen.torrents.iter().filter(|t| t.files_done > 0 && !adds_itself(t) && !shows.iter().any(|s| inside(&t.folder, &s.folder))) {
-        let downloading = t.state != "done";
+        let downloading = !t.finished;
         match offers.iter_mut().find(|o| key(&o.folder) == key(&t.folder)) {
             Some(o) => o.downloading |= downloading,
             None => offers.push(Offer {
@@ -1037,6 +1108,36 @@ mod tests {
         // What a download of Telly's left half there is carried on with.
         let own: HashSet<String> = [key(&dir.join("[Judas] Show - S01E04.mkv").to_string_lossy())].into();
         assert_eq!(over_a_file(&folder, &files(&["[Judas] Show - S01E04.mkv"]), &own), None);
+        // The WEB release, finished and still in Processing, isn't written over by the BD one named alike: only by itself.
+        let web = vec![("aa".repeat(20), vec![key(&dir.join("[Judas] Show - S01E01.mkv").to_string_lossy())])];
+        let bd = own_files(&web, Some(&"bb".repeat(20)), Vec::new());
+        assert_eq!(over_a_file(&folder, &files(&["[Judas] Show - S01E01.mkv"]), &bd).map(String::as_str), Some("[Judas] Show - S01E01.mkv"));
+        let again = own_files(&web, Some(&"aa".repeat(20)), Vec::new());
+        assert_eq!(over_a_file(&folder, &files(&["[Judas] Show - S01E01.mkv"]), &again), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rip_in_your_library_is_never_a_file_a_removed_download_left() {
+        let dir = std::env::temp_dir().join(format!("telly-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Show")).unwrap();
+        let (finished, half) = (dir.join("Show").join("Show - 01.mkv"), dir.join("Show").join("Show - 02.mkv"));
+        std::fs::write(&finished, b"yours").unwrap();
+        std::fs::write(&half, b"half").unwrap();
+        let backend = Backend::open(crate::backend::Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap();
+        let episodes = vec![crate::db::NewEpisode { number: 1, path: finished.to_string_lossy().into_owned(), size: 5, duration: 1400.0 }];
+        backend.db.add_show(&crate::db::NewShow { folder: dir.join("Show").to_string_lossy().into_owned(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        // A download removed while the client checked its files (as after a restart) counted them all as unfinished.
+        let (finished, half) = (key(&finished.to_string_lossy()), key(&half.to_string_lossy()));
+        backend.db.set_setting(LEFT, &json!([finished, half])).unwrap();
+        assert_eq!(left(&backend), vec![half.clone()]);
+        // So a release named alike isn't written over the episode you have.
+        let folder = dir.join("Show").to_string_lossy().into_owned();
+        let own = own_files(&[], Some(&"cc".repeat(20)), left(&backend));
+        assert_eq!(over_a_file(&folder, &["Show - 01.mkv".to_string()], &own).map(String::as_str), Some("Show - 01.mkv"));
+        assert_eq!(over_a_file(&folder, &["Show - 02.mkv".to_string()], &own), None);
+        drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
 

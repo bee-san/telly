@@ -3,7 +3,9 @@
   "bundle": {
     "resources": {
       "extensions/hachidori": "extensions/hachidori",
-      "hachidori.json": "hachidori.json"
+      "hachidori.json": "hachidori.json",
+      "sherpa-onnx/lib/onnxruntime.dll": "onnxruntime.dll",
+      "sherpa-onnx/lib/sherpa-onnx-c-api.dll": "sherpa-onnx-c-api.dll"
     }
   }
 }

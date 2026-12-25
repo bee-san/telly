@@ -47,6 +47,8 @@
   let set = $state.raw<EpisodeSet | null>(null);
   /** The search site's pages are being read for a release of each episode. */
   let lookingForSet = $state(false);
+  /** Which look for a release of each episode is the latest: Show more, a search's next page, doesn't start one. */
+  let setRun = 0;
   /** How many of the set's releases Download all has started, while it's starting them. */
   let sending = $state<{ done: number; of: number } | null>(null);
   /** Releases started downloading from this page. */
@@ -113,16 +115,22 @@
     });
   });
 
+  /** Telly is working out where the entry's downloads go (another library was chosen): a download pressed meanwhile waits for it. */
+  let placing = $state(false);
+  /** Which ask of where it goes is the latest: an older one's answer, coming after, is let go. */
+  let placeRun = 0;
+
   /** Asks where the AniList entry's download goes: in its usual library, or `library`. */
   function placeEntry(library?: number) {
-    const [title, forEntry] = [asked, anilistId];
+    const [title, forEntry, run] = [asked, anilistId, ++placeRun];
     placeFailed = false;
+    placing = true;
     call<DownloadPlan>("placeDownload", { title, anilistId: forEntry, library: library ?? null })
       .then((p) => {
-        if (anilistId === forEntry) plan = p;
+        if (anilistId === forEntry && run === placeRun) [plan, placing] = [p, false];
       })
       .catch(() => {
-        if (anilistId === forEntry) placeFailed = true;
+        if (anilistId === forEntry && run === placeRun) [placeFailed, placing] = [true, false];
       });
   }
 
@@ -133,7 +141,7 @@
     searching = true;
     searchError = "";
     const at = next ? pageNo + 1 : 1;
-    if (!next) findSet(run, query);
+    if (!next) findSet(query);
     try {
       const found = await call<NyaaFound>("searchNyaa", { q: query, category, trusted, sort, page: at });
       if (run !== searchRun) return;
@@ -149,18 +157,19 @@
   }
 
   /** Looks for a release of each episode of the AniList entry, for when the search site has no one release of them all. */
-  async function findSet(run: number, query: string) {
+  async function findSet(query: string) {
+    const run = ++setRun;
     set = null;
     const forEntry = anilistId && query === asked.trim() ? anilistId : null;
+    lookingForSet = !!forEntry;
     if (!forEntry) return;
-    lookingForSet = true;
     try {
       const found = await call<EpisodeSet | null>("everyEpisode", { q: query, category, trusted, anilistId: forEntry });
-      if (run === searchRun) set = found;
+      if (run === setRun) set = found;
     } catch {
       // The releases listed are still there to pick from.
     } finally {
-      if (run === searchRun) lookingForSet = false;
+      if (run === setRun) lookingForSet = false;
     }
   }
 
@@ -170,13 +179,13 @@
   /** Starts `go` into the library chosen above the results. Pressed before Telly knows where the entry
    *  goes, it waits for that. */
   function intoLibrary(what: string, go: (library: number | null) => void) {
-    if (entry && !show && !plan && !placeFailed) choosing = { what, go };
+    if (entry && !show && (!plan || placing) && !placeFailed) choosing = { what, go };
     else go(entry ? (plan?.to.library ?? null) : null);
   }
 
   // Once Telly knows where the entry goes, a download that waited on it starts.
   $effect(() => {
-    if (!choosing || (!plan && !placeFailed)) return;
+    if (!choosing || ((!plan || placing) && !placeFailed)) return;
     const go = choosing.go;
     choosing = null;
     go(plan?.to.library ?? null);
@@ -376,7 +385,7 @@
   {/if}
 </div>
 
-{#if choosing && !plan}
+{#if choosing && (!plan || placing)}
   <div class="modal-bg" role="presentation" onclick={(e) => e.target === e.currentTarget && (choosing = null)} onkeydown={(e) => e.key === "Escape" && (choosing = null)}>
     <div class="sheet" role="dialog" aria-modal="true" aria-label="Finding where it goes">
       <p class="sheet-note"><span class="spin"></span> Finding where it goes in your library…</p>

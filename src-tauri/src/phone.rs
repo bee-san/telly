@@ -33,10 +33,12 @@ pub const PORT: u16 = 8775;
 const SHARE: &str = "phone.share";
 /// Setting (PC): the code a phone pairs with.
 const CODE: &str = "phone.code";
-/// Setting (PC): the phones paired, [{token, name, at}].
+/// Setting (PC): the phones paired, [{token, name, phone, at}].
 const PHONES: &str = "phone.phones";
 /// Setting (phone): the PC it's paired with, {address, token, name}.
 const PC: &str = "phone.pc";
+/// Setting (phone): its own id, which the PC knows it by among the phones paired.
+const ME: &str = "phone.id";
 /// Setting (phone): when progress was last given to the PC (unix ms).
 const SENT: &str = "phone.sentAt";
 /// Setting (phone): each episode's subtitles as the phone has them, by the PC's stamp.
@@ -177,6 +179,23 @@ fn phone_copy(backend: &Backend, id: i64) -> PathBuf {
     phone_dir(backend).join(format!("{id}.mp4"))
 }
 
+/// How long a copy made for the phone waits on the PC for the phone to take it.
+const UNTAKEN: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Deletes, as Telly starts, the copies made for the phone that it won't
+/// take: half made when Telly closed, or made a week ago and more (the phone
+/// was closed while getting it, or getting it failed and wasn't tried
+/// again). Getting the episode again makes its copy again.
+fn clear_untaken(backend: &Backend) {
+    for file in std::fs::read_dir(phone_dir(backend)).into_iter().flatten().flatten() {
+        let half = file.file_name().to_string_lossy().ends_with(".part.mp4");
+        let old = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > UNTAKEN);
+        if half || old {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
 /// The file the phone copies for an episode: as made or picked for it, else a copy left from before.
 fn phone_file(backend: &Backend, id: i64) -> Option<PathBuf> {
     let made = lock(&backend.phone.making).get(&id).cloned().unwrap_or_default();
@@ -243,6 +262,10 @@ pub fn set_sharing(backend: &Backend, on: bool) -> Result<Value> {
 /// Forgets every phone paired: they pair again with the code.
 pub fn forget_phones(backend: &Backend) -> Result<Value> {
     backend.db.set_setting(PHONES, &json!([]))?;
+    // No phone comes for the copies made for one.
+    lock(&backend.phone.waiting).clear();
+    lock(&backend.phone.making).clear();
+    let _ = std::fs::remove_dir_all(phone_dir(backend));
     Ok(sharing_state(backend))
 }
 
@@ -411,8 +434,10 @@ fn pair(backend: &Backend, body: &Value) -> Result<Value> {
     let token = format!("{:016x}{:016x}", random(), random());
     let mut phones = backend.db.setting(PHONES).ok().flatten().and_then(|p| p.as_array().cloned()).unwrap_or_default();
     let name = body["name"].as_str().unwrap_or("Your phone").to_string();
-    phones.retain(|p| p["name"] != name.as_str());
-    phones.push(json!({ "token": token, "name": name, "at": crate::util::now_ms() }));
+    // A phone pairing again takes its own place, not another phone's: by its id, or by its name where an older Telly says none.
+    let phone = body["phone"].as_str().unwrap_or(&name).to_string();
+    phones.retain(|p| p["phone"].as_str().or(p["name"].as_str()) != Some(phone.as_str()));
+    phones.push(json!({ "token": token, "name": name, "phone": phone, "at": crate::util::now_ms() }));
     backend.db.set_setting(PHONES, &json!(phones))?;
     Ok(json!({ "token": token, "name": computer_name() }))
 }
@@ -500,13 +525,25 @@ fn make(backend: &Backend, body: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// Whether the phone's copy of an episode can be made now: the PC has got it
+/// ready, or couldn't (its rip may still play on the phone, and if not the
+/// phone is told why), or it's no longer in Telly (which the phone is told).
+fn can_make(backend: &Backend, id: i64) -> bool {
+    match backend.db.episode(id) {
+        Ok(Some(e)) => e.media_state == "ready" || e.media_state == "failed",
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 fn copy_worker(backend: &Backend) {
+    clear_untaken(backend);
     loop {
         let (id, plays) = {
             let mut waiting = lock(&backend.phone.waiting);
             loop {
                 // An episode not ready yet waits its turn behind those that are.
-                let ready = waiting.iter().position(|(id, _)| backend.db.episode(*id).ok().flatten().is_some_and(|e| e.media_state == "ready"));
+                let ready = waiting.iter().position(|(id, _)| can_make(backend, *id));
                 if let Some(i) = ready {
                     break waiting.remove(i).expect("there");
                 }
@@ -535,7 +572,9 @@ fn make_copy(backend: &Backend, id: i64, plays: &Plays, progress: &dyn Fn(f64)) 
     let ffprobe = tools.ffprobe.clone().ok_or_else(|| anyhow!("Telly on the PC needs ffprobe for this"))?;
     let input = PathBuf::from(if episode.play_path.is_empty() { &episode.path } else { &episode.play_path });
     let probe = media::probe(&ffprobe, &input)?;
-    let audio = (episode.audio_index.max(0) as usize).min(probe.audio.len().saturating_sub(1));
+    // A ready episode's track is the one it plays; one the PC couldn't get ready has its rip's Japanese track, as converting it would.
+    let audio = if episode.media_state == "ready" { episode.audio_index.max(0) as usize } else { jobs::playing_track(&episode, &probe) };
+    let audio = audio.min(probe.audio.len().saturating_sub(1));
     let plan = phone_plan(&probe, &input, audio, plays);
     if plan == PhonePlan::AsIs {
         return Ok((input, plan));
@@ -633,13 +672,33 @@ pub fn find() -> Result<Value> {
     Ok(json!(found))
 }
 
+/// What the PC calls this phone among those paired: its model, as Android says.
+fn phone_name() -> String {
+    #[cfg(target_os = "android")]
+    if let Ok(out) = std::process::Command::new("getprop").arg("ro.product.model").output() {
+        let model = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !model.is_empty() {
+            return model;
+        }
+    }
+    "Telly on your phone".into()
+}
+
 /// Pairs the phone with the PC at `address` (a port after it or not) by the code it shows.
 pub fn pair_with(backend: &Backend, address: &str, code: &str) -> Result<Value> {
     let address = address.trim().trim_start_matches("http://").trim_end_matches('/').to_string();
     let address = if address.contains(':') { address } else { format!("{address}:{PORT}") };
+    let me = match backend.db.setting_str(ME) {
+        id if !id.is_empty() => id,
+        _ => {
+            let id = format!("{:016x}", random());
+            backend.db.set_setting(ME, &json!(id))?;
+            id
+        }
+    };
     let mut response = agent(15)
         .post(&format!("http://{address}/pair"))
-        .send_json(json!({ "code": code.trim(), "name": "Telly on your phone" }))
+        .send_json(json!({ "code": code.trim(), "name": phone_name(), "phone": me }))
         .map_err(|e| unreachable(&address, e))?;
     let status = response.status().as_u16();
     let value: Value = response.body_mut().read_json().unwrap_or(Value::Null);
@@ -774,25 +833,39 @@ fn take_library(backend: &Backend, library: &Value, also: &[i64]) -> Result<()> 
 /// Gets the dictionaries the PC has that the phone hasn't (or has an older
 /// copy of), and lets go of those the PC no longer has.
 fn take_dictionaries(backend: &Backend, library: &Value) -> Result<()> {
+    let listed: Vec<&Value> = library["dictionaries"].as_array().into_iter().flatten().collect();
+    let have = || -> Result<serde_json::Map<String, Value>> { Ok(backend.db.setting(DICTIONARIES)?.and_then(|v| v.as_object().cloned()).unwrap_or_default()) };
+    // Those the PC has that the phone hasn't, or has an older copy of.
+    let new = |have: &serde_json::Map<String, Value>| -> Vec<(String, String)> {
+        listed
+            .iter()
+            .filter_map(|d| Some((d["name"].as_str()?, d["revision"].as_str()?)))
+            .filter(|(name, revision)| !name.contains(['/', '\\']) && !name.contains("..") && have.get(*name).and_then(Value::as_str) != Some(*revision))
+            .map(|(name, revision)| (name.to_string(), revision.to_string()))
+            .collect()
+    };
+    let listed_name = |name: &str| listed.iter().any(|d| d["name"] == name);
+    // With nothing to get or let go of, an install that's running (minutes, for a big dictionary) isn't waited for.
+    let had = have()?;
+    if new(&had).is_empty() && had.keys().all(|name| listed_name(name)) {
+        return Ok(());
+    }
     // Not while one of these files is being installed.
     let _installing = crate::lookups::hold(backend);
     let dir = dictionaries_dir(backend);
     std::fs::create_dir_all(&dir)?;
-    let mut have = backend.db.setting(DICTIONARIES)?.and_then(|v| v.as_object().cloned()).unwrap_or_default();
-    let listed: Vec<&Value> = library["dictionaries"].as_array().into_iter().flatten().collect();
-    for d in &listed {
-        let (Some(name), Some(revision)) = (d["name"].as_str(), d["revision"].as_str()) else { continue };
-        if name.contains(['/', '\\']) || name.contains("..") || have.get(name).and_then(Value::as_str) == Some(revision) {
-            continue;
-        }
-        let path = dir.join(name);
+    let mut have = have()?;
+    for (name, revision) in new(&have) {
+        let path = dir.join(&name);
         let _ = std::fs::remove_file(&path);
-        let encoded = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string();
+        let encoded = percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC).to_string();
         get_file(backend, &format!("dictionary/{encoded}"), &path, &|_| {})?;
-        have.insert(name.to_string(), json!(revision));
+        have.insert(name, json!(revision));
+        // Kept as each one comes: one that fails after it doesn't have it sent again.
+        backend.db.set_setting(DICTIONARIES, &Value::Object(have.clone()))?;
     }
     have.retain(|name, _| {
-        let kept = listed.iter().any(|d| d["name"] == name.as_str());
+        let kept = listed_name(name);
         if !kept {
             let _ = std::fs::remove_file(dir.join(name));
         }
@@ -923,7 +996,8 @@ fn make_room(backend: &Backend, size: u64) -> Result<()> {
     Ok(())
 }
 
-/// Copies the episodes asked for over from the PC, one at a time.
+/// Copies the episodes asked for over from the PC, one at a time: those the
+/// PC has made first, while it makes the others.
 pub fn start_getting(backend: Arc<Backend>) {
     std::thread::Builder::new()
         .name("telly-get".into())
@@ -931,7 +1005,7 @@ pub fn start_getting(backend: Arc<Backend>) {
             let next = {
                 let mut getting = lock(&backend.phone.getting);
                 loop {
-                    if let Some(g) = getting.iter().find(|g| g.state == "waiting" || g.state == "copying").cloned() {
+                    if let Some(g) = getting.iter().find(|g| g.state != "failed").cloned() {
                         break g;
                     }
                     getting = backend.phone.get_wake.wait(getting).unwrap_or_else(|e| e.into_inner());
@@ -943,7 +1017,13 @@ pub fn start_getting(backend: Arc<Backend>) {
                 }
             };
             match get_one(&backend, &next, &|state, progress| set(state, progress, String::new())) {
-                Ok(()) => lock(&backend.phone.getting).retain(|g| g.id != next.id),
+                Ok(true) => lock(&backend.phone.getting).retain(|g| g.id != next.id),
+                // Not made yet: the others are seen to first, and the PC asked again after them.
+                Ok(false) => {
+                    if behind_the_rest(&mut lock(&backend.phone.getting), next.id) {
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
                 Err(e) => {
                     set("failed", 0.0, format!("{e:#}"));
                 }
@@ -952,9 +1032,21 @@ pub fn start_getting(backend: Arc<Backend>) {
         .ok();
 }
 
-/// Waits for the PC to make the episode's copy, then copies it over.
-fn get_one(backend: &Backend, g: &Getting, set: &dyn Fn(&'static str, f64)) -> Result<()> {
-    let (size, ext) = loop {
+/// Puts the episode `id`, whose copy the PC hasn't made yet, behind the others
+/// being got, and says whether every one is waiting for the PC (then it's asked
+/// again in a moment, rather than at once).
+fn behind_the_rest(getting: &mut Vec<Getting>, id: i64) -> bool {
+    if let Some(i) = getting.iter().position(|g| g.id == id) {
+        let g = getting.remove(i);
+        getting.push(g);
+    }
+    getting.iter().filter(|g| g.state != "failed").all(|g| g.state == "making")
+}
+
+/// Copies the episode over once the PC has made its copy; false while it
+/// hasn't yet (it's asked to, when it isn't making it).
+fn get_one(backend: &Backend, g: &Getting, set: &dyn Fn(&'static str, f64)) -> Result<bool> {
+    let (size, ext) = {
         let library = ask(backend, "library", None)?;
         let e = library["shows"]
             .as_array()
@@ -965,17 +1057,23 @@ fn get_one(backend: &Backend, g: &Getting, set: &dyn Fn(&'static str, f64)) -> R
             .cloned()
             .ok_or_else(|| anyhow!("That episode isn’t in Telly on the PC any more"))?;
         match e["phone"]["state"].as_str() {
-            Some("ready") => break (e["phone"]["size"].as_u64().unwrap_or(0), e["phone"]["ext"].as_str().filter(|x| !x.is_empty()).unwrap_or("mkv").to_string()),
+            Some("ready") => (e["phone"]["size"].as_u64().unwrap_or(0), e["phone"]["ext"].as_str().filter(|x| !x.is_empty()).unwrap_or("mkv").to_string()),
             Some("failed") => return Err(anyhow!("The PC couldn’t make the phone’s copy: {}", e["phone"]["error"].as_str().unwrap_or(""))),
-            Some("working") => set("making", e["phone"]["progress"].as_f64().unwrap_or(0.0)),
+            Some("working") => {
+                set("making", e["phone"]["progress"].as_f64().unwrap_or(0.0));
+                return Ok(false);
+            }
             Some("none") => {
                 let plays = lock(&backend.phone.plays).clone();
                 ask(backend, "make", Some(&json!({ "ids": [g.id], "plays": plays })))?;
                 set("making", 0.0);
+                return Ok(false);
             }
-            _ => set("making", 0.0),
+            _ => {
+                set("making", 0.0);
+                return Ok(false);
+            }
         }
-        std::thread::sleep(Duration::from_secs(2));
     };
     let path = copies(backend).join(format!("{}.{ext}", g.id));
     let part = path.with_extension(format!("{ext}.part"));
@@ -985,7 +1083,7 @@ fn get_one(backend: &Backend, g: &Getting, set: &dyn Fn(&'static str, f64)) -> R
     get_file(backend, &format!("video/{}", g.id), &path, &|done| set("copying", done as f64 / size.max(1) as f64))?;
     backend.db.set_phone_copy(g.id, Some(&path.to_string_lossy()))?;
     let _ = ask(backend, &format!("got/{}", g.id), Some(&json!({})));
-    Ok(())
+    Ok(true)
 }
 
 /// The phone's Library: each show it has something of, the last watched
@@ -1029,7 +1127,9 @@ pub fn card_plan(backend: &Backend, episode_id: i64, start: f64, end: f64, text:
         return Err(anyhow!("This episode isn’t on the phone"));
     }
     let lines = crate::cards::played_lines(backend, episode_id);
-    let line = crate::subs::Line { start, end, text: text.to_string(), ruby: vec![], speaker: String::new(), sign: false };
+    // The line's times in the file, as the player has them: with your nudge (Z and X), where it's heard.
+    let nudge = crate::cards::nudge(backend, episode_id);
+    let line = crate::subs::Line { start: start + nudge, end: end + nudge, text: text.to_string(), ruby: vec![], speaker: String::new(), sign: false };
     let (from, to) = crate::cards::clip_bounds(&lines, &line, &backend.db.setting_str("clip.padding"));
     let from = from.max(0.0);
     let length = (to - from).clamp(0.3, crate::clip::MAX_SECONDS);
@@ -1056,7 +1156,7 @@ pub fn card_plan(backend: &Backend, episode_id: i64, start: f64, end: f64, text:
             "audio": field("anki.field.audio", "SentenceAudio"),
             "info": field("anki.field.info", "MiscInfo"),
         },
-        "info": format!("{} · E{:02} · {}", show.title, episode.number, crate::util::clock(from + 0.25)),
+        "info": format!("{} · E{:02} · {}", show.title, episode.number, crate::util::clock(line.start)),
     }))
 }
 
@@ -1083,6 +1183,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("telly-phone-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         (Backend::open(Dirs { local: dir.clone(), roaming: dir.clone() }).unwrap(), dir)
+    }
+
+    #[test]
+    fn copies_made_for_the_phone_go_when_it_won_t_take_them() {
+        let (backend, dir) = library("untaken");
+        std::fs::create_dir_all(phone_dir(&backend)).unwrap();
+        let (old, new, half) = (phone_copy(&backend, 1), phone_copy(&backend, 2), phone_copy(&backend, 3).with_extension("part.mp4"));
+        for f in [&old, &new, &half] {
+            std::fs::write(f, b"copy").unwrap();
+        }
+        let file = std::fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600)).unwrap();
+        drop(file);
+        // When Telly starts: the one made a week and more ago, and the one half made.
+        clear_untaken(&backend);
+        assert!(!old.exists() && !half.exists() && new.is_file());
+        // Forgetting the phones: every one.
+        forget_phones(&backend).unwrap();
+        assert!(!new.exists());
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn probe(codec: &str, pix_fmt: &str, audio: &[&str]) -> media::Probe {
@@ -1118,6 +1239,153 @@ mod tests {
         // A phone that said nothing plays H.264 alone.
         assert_eq!(phone_plan(&probe("hevc", "yuv420p10le", &["aac"]), mkv, 0, &Plays::default()), PhonePlan::Video);
         assert_eq!(phone_plan(&probe("h264", "yuv420p", &["aac"]), mp4, 0, &Plays::default()), PhonePlan::AsIs);
+    }
+
+    #[test]
+    fn the_phone_isnt_kept_waiting_for_an_episode_the_pc_couldnt_get_ready() {
+        let (pc, dir) = library("can-make");
+        let episodes = (1..=3).map(|n| NewEpisode { number: n, path: format!("/rips/{n}.mkv"), size: 10, duration: 1400.0 }).collect();
+        let show = pc.db.add_show(&NewShow { folder: "/rips".into(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        let ids: Vec<i64> = pc.db.episodes(show).unwrap().iter().map(|e| e.id).collect();
+        // Still being got ready: its copy waits.
+        assert!(!can_make(&pc, ids[0]));
+        pc.db.media_ready(ids[0], "/rips/1.mkv", 0, 0).unwrap();
+        assert!(can_make(&pc, ids[0]));
+        // One the PC couldn't convert is made from its rip, which the phone may play.
+        pc.db.media_failed(ids[1], "ffmpeg stopped").unwrap();
+        assert!(can_make(&pc, ids[1]));
+        // One no longer in Telly isn't waited for either.
+        assert!(can_make(&pc, ids[2] + 100));
+        drop(pc);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A PC that sends the dictionaries in `files`, and has none of the others.
+    fn pc_with(files: &'static [(&'static str, &'static [u8])]) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap().to_string();
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let name = request.url().trim_start_matches("/dictionary/").to_string();
+                let name = percent_encoding::percent_decode_str(&name).decode_utf8_lossy().into_owned();
+                let _ = match files.iter().find(|(n, _)| *n == name) {
+                    Some((_, bytes)) => request.respond(tiny_http::Response::from_data(bytes.to_vec())),
+                    None => request.respond(json_response(404, &json!({ "error": format!("{name} isn’t there") }))),
+                };
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn dictionaries_got_before_one_that_fails_are_kept() {
+        let (phone, dir) = library("dictionaries");
+        let address = pc_with(&[("A.zip", b"first"), ("C.zip", b"third")]);
+        phone.db.set_setting(PC, &json!({ "address": address, "token": "t" })).unwrap();
+        let library = json!({ "dictionaries": [
+            { "name": "A.zip", "revision": "1" }, { "name": "B.zip", "revision": "1" }, { "name": "C.zip", "revision": "1" },
+        ] });
+        assert!(take_dictionaries(&phone, &library).is_err());
+        // A came before B failed: it's kept, and not sent again.
+        assert_eq!(dictionaries(&phone), [("A.zip".to_string(), "1".to_string())]);
+        assert_eq!(std::fs::read(dictionaries_dir(&phone).join("A.zip")).unwrap(), b"first");
+        drop(phone);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn getting_episodes_doesnt_wait_for_a_dictionary_being_installed() {
+        let (phone, dir) = library("installing");
+        let phone = Arc::new(phone);
+        phone.db.set_setting(DICTIONARIES, &json!({ "A.zip": "1" })).unwrap();
+        let library = json!({ "dictionaries": [{ "name": "A.zip", "revision": "1" }] });
+        // An install that takes its time, as a big dictionary's does.
+        let (held, installing) = std::sync::mpsc::channel();
+        let install = {
+            let phone = phone.clone();
+            std::thread::spawn(move || {
+                let _one = crate::lookups::hold(&phone);
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(3));
+            })
+        };
+        installing.recv().unwrap();
+        let started = std::time::Instant::now();
+        take_dictionaries(&phone, &library).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "it waited for the install");
+        install.join().unwrap();
+        drop(phone);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_second_phone_paired_leaves_the_first_paired() {
+        let (pc, dir) = library("pairing");
+        pc.db.set_setting(CODE, &json!("123456")).unwrap();
+        let token = |reply: Value| reply["token"].as_str().unwrap().to_string();
+        let thor = token(pair(&pc, &json!({ "code": "123456", "name": "Thor", "phone": "a" })).unwrap());
+        let pixel = token(pair(&pc, &json!({ "code": "123456", "name": "Pixel 8", "phone": "b" })).unwrap());
+        assert!(paired(&pc, Some(&thor)) && paired(&pc, Some(&pixel)));
+        // The Thor pairing again takes its own place.
+        let again = token(pair(&pc, &json!({ "code": "123456", "name": "Thor", "phone": "a" })).unwrap());
+        assert!(!paired(&pc, Some(&thor)) && paired(&pc, Some(&again)) && paired(&pc, Some(&pixel)));
+        assert_eq!(sharing_state(&pc)["phones"].as_array().unwrap().len(), 2);
+        // An older Telly says no id, and takes the place of the one of its name.
+        let old = token(pair(&pc, &json!({ "code": "123456", "name": "Telly on your phone" })).unwrap());
+        let older = token(pair(&pc, &json!({ "code": "123456", "name": "Telly on your phone" })).unwrap());
+        assert!(!paired(&pc, Some(&old)) && paired(&pc, Some(&older)) && paired(&pc, Some(&pixel)));
+        drop(pc);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_card_on_the_phone_is_cut_where_its_line_is_heard() {
+        let (phone, dir) = library("card-nudge");
+        let episodes = vec![NewEpisode { number: 5, path: "/rips/5.mkv".into(), size: 10, duration: 1400.0 }];
+        let show = phone.db.add_show(&NewShow { folder: "/rips".into(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
+        let id = phone.db.episodes(show).unwrap()[0].id;
+        phone.db.set_phone_copy(id, Some("/phone/5.mp4")).unwrap();
+        let line = |start: f64, text: &str| crate::subs::Line { start, end: start + 2.0, text: text.into(), ruby: vec![], speaker: String::new(), sign: false };
+        jobs::write_lines(&phone, id, &[line(100.0, "前"), line(130.0, "今")]).unwrap();
+        // Its subtitles nudged 2 s later: the line at 130 s in the file is heard at 132 s.
+        phone.db.set_nudge(id, 2000).unwrap();
+        let plan = card_plan(&phone, id, 130.0, 132.0, "今").unwrap();
+        let args: Vec<String> = serde_json::from_value(plan["pictureArgs"].clone()).unwrap();
+        assert_eq!(args[args.iter().position(|a| a == "-ss").unwrap() + 1], "131.750");
+        assert!(plan["info"].as_str().unwrap().ends_with("E05 · 2:12"), "{}", plan["info"]);
+        drop(phone);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_episode_the_pc_is_still_making_lets_the_others_be_got_first() {
+        let getting = |id: i64, state: &'static str| Getting { id, show: 1, state, progress: 0.0, size: 0, error: String::new() };
+        let mut list = vec![getting(1, "making"), getting(2, "waiting"), getting(3, "failed")];
+        // Episode 1 isn't made yet: 2 is seen to next, at once.
+        assert!(!behind_the_rest(&mut list, 1));
+        assert_eq!(list.iter().map(|g| g.id).collect::<Vec<_>>(), [2, 3, 1]);
+        list[0].state = "making";
+        // Neither is made: the PC is asked again in a moment.
+        assert!(behind_the_rest(&mut list, 2));
+
+        // Asked about, the PC says it's making episode 7's copy: that's said, and the phone doesn't wait there for it.
+        let (phone, dir) = library("still-making");
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap().to_string();
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let body = json!({ "shows": [{ "episodes": [{ "episode": { "id": 7 }, "phone": { "state": "working", "progress": 0.4 } }] }] });
+                let _ = request.respond(json_response(200, &body));
+            }
+        });
+        phone.db.set_setting(PC, &json!({ "address": address, "token": "t" })).unwrap();
+        let said = Mutex::new(("", 0.0));
+        let started = std::time::Instant::now();
+        assert!(!get_one(&phone, &getting(7, "waiting"), &|state, progress| *lock(&said) = (state, progress)).unwrap());
+        assert_eq!(*lock(&said), ("making", 0.4));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(phone);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

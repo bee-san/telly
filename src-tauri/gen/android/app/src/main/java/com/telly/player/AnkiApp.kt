@@ -46,13 +46,17 @@ class AnkiApp private constructor(val name: String, val packageName: String, pri
   fun fieldNames(r: ContentResolver, model: Long): List<String>? =
     r.each(uri("models", model.toString())) { it.str("field_names") }?.firstOrNull()?.split('\u001f')
 
-  /** Copies the file at `file` (readable by the app) into its media; returns what goes in a field. */
+  /** Copies the file at `file` (readable by the app) into its media; returns what goes in a field, or null when it can't: the card goes without it. */
   fun addMedia(r: ContentResolver, file: Uri, name: String, kind: String): String? {
     val values = ContentValues().apply {
       put("file_uri", file.toString())
       put("preferred_name", name.replace(" ", "_"))
     }
-    val saved = r.insert(uri("media"), values)?.path?.removePrefix("/") ?: return null
+    val saved = try {
+      r.insert(uri("media"), values)?.path?.removePrefix("/")
+    } catch (e: Exception) {
+      null
+    } ?: return null
     return when (kind) {
       "audio" -> "[sound:$saved]"
       "image" -> "<img src=\"$saved\" />"

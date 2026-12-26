@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { michiStatus, when, type MichiState } from "./michi";
 
 const now = new Date(2026, 11, 26, 16, 5).getTime();
-const on: MichiState = { address: "https://michi.example.com", hasKey: true, on: true, sending: false, sentAt: null, trouble: null, refused: false, nextAt: null };
+const on: MichiState = { address: "https://michi.example.com", on: true, sending: false, sentAt: null, trouble: null, refused: false, nextAt: null };
 const status = (change: Partial<MichiState>) => michiStatus({ ...on, ...change }, now, "en-GB");
 
 describe("Michi's status", () => {
@@ -24,6 +24,6 @@ describe("Michi's status", () => {
 
   it("says what went wrong, and what happens next", () => {
     expect(status({ sentAt: now, trouble: "Michi didn’t answer.", nextAt: now + 240_000 })).toEqual({ state: "warn", text: "Michi didn’t answer. Telly tries again at 16:09." });
-    expect(status({ trouble: "Michi doesn’t take this key.", refused: true })).toEqual({ state: "bad", text: "Michi doesn’t take this key. Telly waits until you change that or press Send now." });
+    expect(status({ trouble: "Michi is an older version. Update it.", refused: true })).toEqual({ state: "bad", text: "Michi is an older version. Update it. Telly waits until you change that or press Send now." });
   });
 });

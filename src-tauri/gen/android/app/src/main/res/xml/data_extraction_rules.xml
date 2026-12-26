@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Android 12 and later. Michi's device key (michi.rs) is this device's own: it's in no backup, and doesn't move to a new phone. -->
+<!-- Android 12 and later. Michi's address and what it was sent (michi.rs) are this device's own: they're in no backup, and don't move to a new phone. -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="root" path="Telly/michi" />

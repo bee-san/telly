@@ -377,16 +377,17 @@ In **Settings → Keys and accounts**, **Get a token** opens AniList, which show
 
 Michi is a study tracker on a server of your own. **Settings → Backup and your data → Michi** sends it what you watch in Telly; on the phone it's at the end of **Settings**. It's off until you turn it on.
 
-1. Make a device key on Michi's server (`michi token add "Telly on my PC"`), one for each device.
-2. Enter Michi's address (`https://michi.example.com`) and the key. The address has to be https, except for a Michi on the same device (`http://localhost:27800`).
-3. **Test connection** asks whether Michi is there and takes the key, and sends nothing you watched. Then turn on **Send what you watch to Michi**.
+1. Enter Michi's address (`https://michi.example.com`). It has to be https, except for a Michi on the same device (`http://localhost:27800`).
+2. **Test connection** asks whether Michi is there and what it already has from Telly, and sends nothing you watched.
+3. Turn on **Send what you watch to Michi**.
 
 Everything in Telly's log goes the first time, then only what's new or changed: a little after you leave the player, never while an episode is open in it or a card is being made. **Send now** sends everything again, in case Michi is missing some: it counts nothing twice.
 
 - **What is sent:** for each sitting its number in the log, the show's title, the episode, when it began and ended, the seconds played, and how many lines and characters played; for each card its note's number in Anki, the show's title, the episode and when it was finished (on the phone, added). The text of the lines, your subtitles and your files' names aren't.
-- **When Michi can't be reached** (yours may answer only while Tailscale is connected), nothing is lost: Telly tries again after 1 minute, then 2, 4 and so on up to an hour, and when it opens again. When Michi refuses something, a revoked key, say, Settings says what to do, and Telly waits until you change it or press Send now.
-- **The PC and the phone** each send what was played and which cards were made on them, with a key of their own, so nothing counts twice. A card that both know is the same note in Anki, and counts once. Cards added on the phone with Telly 0.18.0 or earlier aren't sent, as it kept no record of them.
-- **The key** goes to that address alone, also when it leads to another one. Telly doesn't show it again, and it isn't in Telly's backups or in Android's: on a new device, make a new one.
+- **When Michi can't be reached** (yours may answer only while Tailscale is connected), nothing is lost: Telly tries again after 1 minute, then 2, 4 and so on up to an hour, and when it opens again. When Michi refuses something, Settings says what to do, and Telly waits until you change it or press Send now.
+- **The PC and the phone** each send what was played and which cards were made on them, so nothing counts twice. A card that both know is the same note in Anki, and counts once. Cards added on the phone with Telly 0.18.0 or earlier aren't sent, as it kept no record of them.
+- **No key is needed**, so whatever can reach your Michi can change what's in it: keep it on a private network, such as Tailscale. A Michi that still asks for a key is an older version: update it. Telly forgets a key that 0.18.0 saved.
+- **The address** is the only place Telly sends to, also when it leads to another one. It isn't in Telly's backups or in Android's: on a new device, enter it again.
 - **Restoring an older backup**, or deleting the log, takes nothing out of Michi. Delete it there.
 
 ## 🎯 How subtitles are matched
@@ -527,7 +528,7 @@ On the cards over the player (the end of an episode, Previously on, a video that
 
 ## 💾 Backing up, and moving to another computer
 
-**Settings → Backup and your data → Back up…** saves one file (a .zip) with what Telly can't make again: your shows, where you are in each and what you watched, your settings, the subtitles with your choices and nudges, Tidepool's log, the words you know and your AniList list. It can be made while Telly is busy: each database is copied whole as it is at that moment. Telly's copies of episodes, covers, the seek bar's pictures, line search's index, recommendations and the character dictionary aren't in it, as Telly makes them again, and nor are your rips. A backup holds your Jimaku and OpenRouter keys and your AniList token, so keep it where only you can open it. Your key to Michi isn't in it.
+**Settings → Backup and your data → Back up…** saves one file (a .zip) with what Telly can't make again: your shows, where you are in each and what you watched, your settings, the subtitles with your choices and nudges, Tidepool's log, the words you know and your AniList list. It can be made while Telly is busy: each database is copied whole as it is at that moment. Telly's copies of episodes, covers, the seek bar's pictures, line search's index, recommendations and the character dictionary aren't in it, as Telly makes them again, and nor are your rips. A backup holds your Jimaku and OpenRouter keys and your AniList token, so keep it where only you can open it. Michi's address isn't in it.
 
 **Restore…**, in the same place, or **Restore its backup…** on the first screen of the setup on a new install, says what's in a backup (which Telly made it, when, and how many shows and episodes) before anything changes. **Restore and restart** puts it in place of the library here, and Telly starts again into it:
 
@@ -551,7 +552,7 @@ On the cards over the player (the end of an episode, Previously on, a video that
 | `%LOCALAPPDATA%\Telly\recommended.json` | what AniList's users recommend for each of your shows, kept for a week |
 | `%LOCALAPPDATA%\Telly\anilist-list.json` | the anime on your AniList list, with each one's status and your score, once you've signed in |
 | `%LOCALAPPDATA%\Telly\libraries-passed-over.json` | the videos in your libraries' folders that Telly looked at and didn't add, or that you removed |
-| `%LOCALAPPDATA%\Telly\michi` | Michi's address, your key to it, and what it has already been sent |
+| `%LOCALAPPDATA%\Telly\michi` | Michi's address and what it has already been sent |
 | `%LOCALAPPDATA%\Telly\torrents` | the downloads, how far each got, and the torrent network's nodes Telly knows |
 | Your libraries' folders (Settings → Library and downloads) | downloads of the shows you said they were, each [in its place](#%EF%B8%8F-downloading) |
 | `Downloads\Telly` in your home folder | new shows' downloads that no library takes, a folder each (Settings → Library and downloads can choose another) |

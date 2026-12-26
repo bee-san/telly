@@ -2,8 +2,6 @@
 
 export interface MichiState {
   address: string;
-  /** Whether there's a device key. The key itself never comes here. */
-  hasKey: boolean;
   on: boolean;
   sending: boolean;
   /** When Michi last took something (unix ms). */

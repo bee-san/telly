@@ -178,6 +178,9 @@ pub fn set(backend: &Backend, address: Option<String>, key: Option<String>, on: 
             // Another Michi, or another device to it: it may have nothing yet.
             kept.sent.clear();
             kept.trouble = None;
+            if after.address != before.address {
+                kept.sent_at = None;
+            }
             (kept.address, kept.key) = (after.address, after.key);
         }
         if on == Some(true) {
@@ -678,6 +681,9 @@ mod tests {
         watch(&backend, 7, 1_700_020_000_000, 1300.0);
         look(&backend);
         assert!(lock(&michi.asked).is_empty());
+        // When it last sent is said of the Michi at this address.
+        assert!(state(&backend)["sentAt"].is_i64());
+        assert!(set(&backend, Some("https://michi.example.com".into()), None, None).unwrap()["sentAt"].is_null());
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }

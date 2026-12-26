@@ -1727,7 +1727,7 @@ impl Backend {
                 crate::library::view(self)
             }
             "michi" => Ok(crate::michi::state(self)),
-            "setMichi" => crate::michi::set(self, arg(&args, "address")?, arg(&args, "key")?, arg(&args, "on")?),
+            "setMichi" => crate::michi::set(self, arg(&args, "address")?, arg(&args, "on")?),
             "testMichi" => crate::michi::test(self),
             "sendToMichi" => crate::michi::send_now(self),
             "phoneSharing" => Ok(crate::phone::sharing_state(self)),

@@ -249,7 +249,7 @@
     { label: "Claude Code", page: "keys", group: "accounts" },
     { label: "Back up and restore", page: "backup", group: "backup" },
     { label: "Tidepool", page: "backup", group: "tidepool", words: "log" },
-    { label: "Michi", page: "backup", group: "michi", words: "study tracker send sync address device key token server" },
+    { label: "Michi", page: "backup", group: "michi", words: "study tracker send sync address server" },
     { label: "Where Telly keeps its data", page: "backup", group: "data", words: "folder" },
   ];
 
@@ -1327,7 +1327,7 @@
         <section class="group" id="backup">
           <h3>Backup</h3>
           <p class="lede">A backup is one file with what Telly can’t make again: your shows, where you are in each and what you watched, your settings, the subtitles and your nudges to their timing, Tidepool’s log, the words you know and your AniList list. Restore it on a new computer or after reinstalling. Telly’s copies of episodes, covers and the seek bar’s pictures aren’t in it, as Telly makes them again.</p>
-          <p class="lede">It holds your Jimaku and OpenRouter keys and your AniList token, so keep it where only you can open it. Your key to Michi isn’t in it.</p>
+          <p class="lede">It holds your Jimaku and OpenRouter keys and your AniList token, so keep it where only you can open it.</p>
           <div class="card">
             {#if restoring}
               <div class="row tall moved">

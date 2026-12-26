@@ -1,5 +1,5 @@
 //! Sends what you watched to Michi, a study tracker on a server of your own,
-//! once you've given its address and a device key in Settings and turned it on.
+//! once you've given its address in Settings and turned it on.
 //!
 //! It's read from telly-log.sqlite (log.rs): each sitting's show, episode,
 //! times, lines and characters, and each card's show, episode and time. The
@@ -15,10 +15,9 @@
 //! again after longer and longer pauses. Something Michi refuses isn't tried
 //! again by itself: Settings says what to do.
 //!
-//! The address, the key and what was sent are in a file of their own,
-//! `michi/michi.json`, not among the library's settings: so the key is in no
-//! backup (Telly's or Android's, whose rules leave the folder out), and no
-//! page is ever given it.
+//! The address and what was sent are in a file of their own, `michi/michi.json`,
+//! not among the library's settings: they're this device's, and in no backup
+//! (Telly's or Android's, whose rules leave the folder out).
 
 use crate::backend::Backend;
 use crate::util::now_ms;
@@ -41,12 +40,11 @@ const LONGEST_PAUSE: i64 = 60;
 /// The most bytes of rows in one request: half of the 1 MB Michi takes.
 const PART: usize = 500_000;
 
-/// What's kept in michi.json. Never shown whole: it has the key.
+/// What's kept in michi.json.
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Kept {
     address: String,
-    key: String,
     on: bool,
     /// When Michi last took something (unix ms).
     sent_at: Option<i64>,
@@ -99,8 +97,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Michi {
     pub fn open(local: &Path) -> Self {
         let path = local.join("michi").join("michi.json");
-        let kept = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        Michi { path, kept: Mutex::new(kept), now: Mutex::default(), wake: Condvar::new() }
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let kept = serde_json::from_slice(&bytes).unwrap_or_default();
+        let michi = Michi { path, kept: Mutex::new(kept), now: Mutex::default(), wake: Condvar::new() };
+        // Telly 0.18.0 kept a device key here too. It's taken off the disk, and
+        // what Michi refused goes again: that may have been the key.
+        if serde_json::from_slice::<Value>(&bytes).is_ok_and(|kept| kept.get("key").is_some()) {
+            michi.note(|kept| kept.trouble = None);
+        }
+        michi
     }
 
     /// Changes what's kept, on disk first: what couldn't be saved isn't changed.
@@ -133,28 +138,14 @@ impl Michi {
     }
 }
 
-/// Where rows go, and the key they go with.
-#[derive(Clone, PartialEq)]
-struct Target {
-    address: String,
-    key: String,
-}
-
-impl Kept {
-    fn target(&self) -> Target {
-        Target { address: self.address.clone(), key: self.key.clone() }
-    }
-}
-
 // ---- Settings -------------------------------------------------------------
 
-/// Settings → Michi: all but the key, of which it says only whether there is one.
+/// Settings → Michi.
 pub fn state(backend: &Backend) -> Value {
     let kept = lock(&backend.michi.kept);
     let now = lock(&backend.michi.now);
     json!({
         "address": kept.address,
-        "hasKey": !kept.key.is_empty(),
         "on": kept.on,
         "sending": now.sending || now.asked,
         "sentAt": kept.sent_at,
@@ -164,26 +155,23 @@ pub fn state(backend: &Backend) -> Value {
     })
 }
 
-/// Changes the address, the key or whether it's on: what's None stays. An
-/// empty address or key is forgotten, and turns sending off.
-pub fn set(backend: &Backend, address: Option<String>, key: Option<String>, on: Option<bool>) -> Result<Value> {
+/// Changes the address or whether it's on: what's None stays. An empty
+/// address is forgotten, and turns sending off.
+pub fn set(backend: &Backend, address: Option<String>, on: Option<bool>) -> Result<Value> {
     let address = address.map(|a| read_address(&a)).transpose()?;
-    let key = key.map(|k| read_key(&k)).transpose()?;
-    let before = lock(&backend.michi.kept).target();
-    let after = Target { address: address.unwrap_or_else(|| before.address.clone()), key: key.unwrap_or_else(|| before.key.clone()) };
-    let ready = !after.address.is_empty() && !after.key.is_empty();
+    let before = lock(&backend.michi.kept).address.clone();
+    let after = address.unwrap_or_else(|| before.clone());
+    let ready = !after.is_empty();
     if on == Some(true) && !ready {
-        bail!("Enter Michi’s address and a device key first.");
+        bail!("Enter Michi’s address first.");
     }
     backend.michi.change(|kept| {
         if after != before {
-            // Another Michi, or another device to it: it may have nothing yet.
+            // Another Michi: it may have nothing yet.
             kept.sent.clear();
             kept.trouble = None;
-            if after.address != before.address {
-                kept.sent_at = None;
-            }
-            (kept.address, kept.key) = (after.address, after.key);
+            kept.sent_at = None;
+            kept.address = after;
         }
         if on == Some(true) {
             kept.trouble = None;
@@ -203,16 +191,16 @@ pub fn send_now(backend: &Backend) -> Result<Value> {
     Ok(state(backend))
 }
 
-/// Test connection: whether there's a Michi at the address, asked without the
-/// key, and then whether it takes the key. Nothing you watched is sent.
+/// Test connection: whether there's a Michi at the address, and then what it
+/// has from Telly. Nothing you watched is sent.
 pub fn test(backend: &Backend) -> Result<Value> {
-    let target = lock(&backend.michi.kept).target();
-    if target.address.is_empty() || target.key.is_empty() {
-        bail!("Enter Michi’s address and a device key first.");
+    let address = lock(&backend.michi.kept).address.clone();
+    if address.is_empty() {
+        bail!("Enter Michi’s address first.");
     }
     let failed = |t: Trouble| anyhow!("{}", t.text);
-    ask(&Target { key: String::new(), ..target.clone() }, "/health", None, "db").map_err(failed)?;
-    let status = ask(&target, "/ingest/status", None, "sources").map_err(failed)?;
+    ask(&address, "/health", None, "db").map_err(failed)?;
+    let status = ask(&address, "/ingest/status", None, "sources").map_err(failed)?;
     let telly = status["sources"].as_array().into_iter().flatten().find(|s| s["source"] == "telly");
     let has = telly.filter(|s| s["status"] == "ok").and_then(|s| s["detail"].as_str());
     // What was refused may go through now.
@@ -221,8 +209,8 @@ pub fn test(backend: &Backend) -> Result<Value> {
         backend.michi.look_again(false);
     }
     Ok(json!({ "text": match has {
-        Some(has) => format!("Michi takes the key. From Telly it has {}", short(has)),
-        None => "Michi takes the key. It has nothing from Telly yet.".into(),
+        Some(has) => format!("Michi answered. From Telly it has {}", short(has)),
+        None => "Michi answered. It has nothing from Telly yet.".into(),
     } }))
 }
 
@@ -243,7 +231,7 @@ fn read_address(typed: &str) -> Result<String> {
     match scheme.as_str() {
         "https" => {}
         "http" if is_here(&uri) => {}
-        "http" => bail!("The address has to start with https://, so nobody on the way can read your key. Only a Michi on this device can do without."),
+        "http" => bail!("The address has to start with https://, so nobody on the way can read what you watch. Only a Michi on this device can do without."),
         _ => return Err(wrong()),
     }
     let path = uri.path().trim_end_matches('/');
@@ -257,21 +245,13 @@ fn is_here(uri: &http::Uri) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn read_key(typed: &str) -> Result<String> {
-    let key = typed.trim();
-    if key.len() > 500 || !key.chars().all(|c| c.is_ascii_graphic()) {
-        bail!("That isn’t a device key. Copy it again: it’s one word that starts with michi_");
-    }
-    Ok(key.to_string())
-}
-
 // ---- Asking Michi ---------------------------------------------------------
 
 /// Asks Michi: GET, or POST when there's a body. `has` is a field its answer
-/// always has, so that another site's page isn't taken for one. The key goes to
-/// the address alone: Telly doesn't follow it when it leads elsewhere.
-fn ask(to: &Target, path: &str, body: Option<String>, has: &str) -> Result<Value, Trouble> {
-    let url = format!("{}/api/v1{path}", to.address);
+/// always has, so that another site's page isn't taken for one. What you watched
+/// goes to the address alone: Telly doesn't follow it when it leads elsewhere.
+fn ask(address: &str, path: &str, body: Option<String>, has: &str) -> Result<Value, Trouble> {
+    let url = format!("{address}/api/v1{path}");
     let uri: http::Uri = url.parse().map_err(|_| Trouble::refused("Michi’s address can’t be read. Enter it again.".into()))?;
     let host = uri.host().unwrap_or_default().to_string();
     let mut config = ureq::Agent::config_builder()
@@ -286,19 +266,15 @@ fn ask(to: &Target, path: &str, body: Option<String>, has: &str) -> Result<Value
         config = config.proxy(None);
     }
     let agent: ureq::Agent = config.build().into();
-    let bearer = format!("Bearer {}", to.key);
     let answer = match body {
-        Some(body) => agent.post(&url).header("Authorization", &bearer).header("Content-Type", "application/json").send(body),
-        None if to.key.is_empty() => agent.get(&url).call(),
-        None => agent.get(&url).header("Authorization", &bearer).call(),
+        Some(body) => agent.post(&url).header("Content-Type", "application/json").send(body),
+        None => agent.get(&url).call(),
     };
     let mut answer = answer.map_err(|e| no_answer(&host, &e))?;
     let status = answer.status().as_u16();
     let leads_to = answer.headers().get("Location").and_then(|l| l.to_str().ok()).and_then(|l| l.parse::<http::Uri>().ok()).and_then(|l| l.host().map(short));
     let read = answer.body_mut().with_config().limit(1 << 20).read_to_string();
-    // What it says may be shown and kept, so not with the key in it.
-    let hidden = |text: &String| if to.key.is_empty() { text.clone() } else { text.replace(&to.key, "…") };
-    let value: Value = read.as_ref().ok().and_then(|text| serde_json::from_str(&hidden(text)).ok()).unwrap_or(Value::Null);
+    let value: Value = read.as_ref().ok().and_then(|text| serde_json::from_str(text).ok()).unwrap_or(Value::Null);
     match status {
         200..=299 if value.get(has).is_some() => Ok(value),
         // It broke off before it had answered.
@@ -306,9 +282,9 @@ fn ask(to: &Target, path: &str, body: Option<String>, has: &str) -> Result<Value
         200..=299 => Err(Trouble::refused(format!("{host} answered, but it isn’t Michi. Check the address."))),
         300..=399 => {
             let elsewhere = leads_to.map_or(String::new(), |l| format!(" ({l})"));
-            Err(Trouble::refused(format!("{host} leads to another address{elsewhere}. Telly doesn’t send your key on to it. If that is Michi, enter its address here.")))
+            Err(Trouble::refused(format!("{host} leads to another address{elsewhere}. Telly sends nothing on to it. If that is Michi, enter its address here.")))
         }
-        401 => Err(Trouble::refused("Michi doesn’t take this key: it’s wrong or was revoked. Make a new one on Michi’s server and enter it here.".into())),
+        401 => Err(Trouble::refused(format!("The Michi at {host} is an older version: it still asks for a key, and Telly no longer sends one. Update Michi."))),
         404 | 405 => Err(Trouble::refused(format!("There’s no Michi at this address on {host}. Check the address, or update Michi."))),
         400..=499 => {
             let why = value["error"].as_str().map_or(format!("error {status}"), short);
@@ -427,7 +403,7 @@ fn quiet(backend: &Backend) -> bool {
 
 /// Sends what Michi hasn't got, or everything when `asked`. Gives true once
 /// all of it went, false when it stopped on the way (something plays, or the settings changed).
-fn send(backend: &Backend, to: &Target, asked: bool) -> Result<bool, Trouble> {
+fn send(backend: &Backend, to: &str, asked: bool) -> Result<bool, Trouble> {
     let mut rows = rows(&backend.log.path).map_err(|e| Trouble::later(format!("Telly couldn’t read what you watched: {e:#}.")))?;
     if !asked {
         let kept = lock(&backend.michi.kept);
@@ -440,7 +416,7 @@ fn send(backend: &Backend, to: &Target, asked: bool) -> Result<bool, Trouble> {
     for part in parts(&rows, PART) {
         let still = {
             let kept = lock(&backend.michi.kept);
-            kept.on && kept.target() == *to
+            kept.on && kept.address == to
         };
         if !still || !(asked || quiet(backend)) {
             return Ok(false);
@@ -454,7 +430,7 @@ fn send(backend: &Backend, to: &Target, asked: bool) -> Result<bool, Trouble> {
         }
         let trouble = left_out.clone();
         backend.michi.note(|kept| {
-            if kept.target() != *to {
+            if kept.address != to {
                 return;
             }
             if problem.is_none() {
@@ -472,7 +448,7 @@ fn look(backend: &Backend) {
     let michi = &backend.michi;
     let (to, on, refused) = {
         let kept = lock(&michi.kept);
-        (kept.target(), kept.on, kept.trouble.as_ref().is_some_and(|t| t.refused))
+        (kept.address.clone(), kept.on, kept.trouble.as_ref().is_some_and(|t| t.refused))
     };
     // Counted before the log is read, so what's added meanwhile is seen at the next look.
     let changes = backend.log.changes();
@@ -490,14 +466,14 @@ fn look(backend: &Backend) {
     };
     let sent = send(backend, &to, asked);
     if let Err(trouble) = &sent {
-        // Not of an address or key that has been changed meanwhile.
+        // Not of an address that has been changed meanwhile.
         michi.note(|kept| {
-            if kept.on && kept.target() == to {
+            if kept.on && kept.address == to {
                 kept.trouble = Some(trouble.clone());
             }
         });
     }
-    let same = lock(&michi.kept).target() == to;
+    let same = lock(&michi.kept).address == to;
     let mut now = lock(&michi.now);
     now.sending = false;
     // Changed while it was sending: it's looked at anew.
@@ -544,14 +520,14 @@ mod tests {
     use crate::backend::Dirs;
     use crate::log::{Seen, Sitting};
 
-    const KEY: &str = "michi_a-key-only-for-tests";
-
     /// A stand-in for Michi: it keeps rows by their ids, as Michi does.
     #[derive(Default)]
     struct Michi {
         rows: Mutex<HashMap<String, Value>>,
-        /// Every request: its path, its Authorization, and how many rows it had.
-        asked: Mutex<Vec<(String, Option<String>, usize)>>,
+        /// Every request: its path, and how many rows it had.
+        asked: Mutex<Vec<(String, usize)>>,
+        /// It's an older one, which needs a key.
+        older: Mutex<bool>,
         /// The status and body it answers everything with, when set, and where it sends you.
         instead: Mutex<Option<(u16, String, Option<String>)>>,
         /// What it says of rows it left out.
@@ -578,21 +554,21 @@ mod tests {
         }
 
         fn answer(&self, request: &mut tiny_http::Request) -> (u16, String, Option<String>) {
-            let bearer = request.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.to_string());
+            assert!(!request.headers().iter().any(|h| h.field.equiv("Authorization")), "Telly has no key to send");
             let mut body = String::new();
             request.as_reader().read_to_string(&mut body).unwrap();
             assert!(body.len() < 1 << 20);
             let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let rows = body["rows"].as_array().cloned().unwrap_or_default();
             let path = request.url().to_string();
-            lock(&self.asked).push((path.clone(), bearer.clone(), rows.len()));
+            lock(&self.asked).push((path.clone(), rows.len()));
             if let Some(instead) = lock(&self.instead).clone() {
                 return instead;
             }
             if path == "/api/v1/health" {
                 return (200, json!({ "status": "ok", "db": { "ok": true } }).to_string(), None);
             }
-            if bearer != Some(format!("Bearer {KEY}")) {
+            if *lock(&self.older) {
                 return (401, json!({ "error": "This call needs a device token." }).to_string(), None);
             }
             let mut kept = lock(&self.rows);
@@ -610,7 +586,7 @@ mod tests {
 
         /// How many rows each request to take some had, since last asked.
         fn sent(&self) -> Vec<usize> {
-            std::mem::take(&mut *lock(&self.asked)).into_iter().filter(|(path, ..)| path.ends_with("/ingest/telly")).map(|(.., rows)| rows).collect()
+            std::mem::take(&mut *lock(&self.asked)).into_iter().filter(|(path, _)| path.ends_with("/ingest/telly")).map(|(_, rows)| rows).collect()
         }
     }
 
@@ -629,7 +605,7 @@ mod tests {
     }
 
     fn set_up(backend: &Backend, address: &str) {
-        set(backend, Some(address.into()), Some(KEY.into()), Some(true)).unwrap();
+        set(backend, Some(address.into()), Some(true)).unwrap();
     }
 
     #[test]
@@ -639,15 +615,15 @@ mod tests {
         let first = watch(&backend, 5, 1_700_000_000_000, 1300.0);
         watch(&backend, 6, 1_700_010_000_000, 1300.0);
         backend.log.card(14, "Yuru Camp", Some(98444), 5, 1_700_000_100_000).unwrap();
-        // Off, as it is until it's turned on: nothing goes, with an address and a key there too.
+        // Off, as it is until it's turned on: nothing goes, with an address there too.
         look(&backend);
-        set(&backend, Some(address.clone()), Some(KEY.into()), None).unwrap();
+        set(&backend, Some(address.clone()), None).unwrap();
         look(&backend);
         assert!(send_now(&backend).is_err());
         look(&backend);
         assert!(lock(&michi.asked).is_empty());
 
-        set(&backend, None, None, Some(true)).unwrap();
+        set(&backend, None, Some(true)).unwrap();
         look(&backend);
         assert_eq!(michi.sent(), [3]);
         let row = lock(&michi.rows)[&format!("episode:{first}@1700000000000")].clone();
@@ -675,17 +651,22 @@ mod tests {
         let backend = Backend::open(dirs).unwrap();
         look(&backend);
         assert!(michi.sent().is_empty());
-        // Another key may be to another Michi: everything goes. Off again: nothing.
-        set(&backend, None, Some("michi_another".into()), None).unwrap();
+        // Another address may be another Michi: everything goes. Off again: nothing.
+        set(&backend, Some("https://michi.example.com".into()), None).unwrap();
+        set(&backend, Some(address), None).unwrap();
         look(&backend);
         assert_eq!(michi.sent(), [4]);
-        set(&backend, None, None, Some(false)).unwrap();
+        set(&backend, None, Some(false)).unwrap();
         watch(&backend, 7, 1_700_020_000_000, 1300.0);
         look(&backend);
         assert!(lock(&michi.asked).is_empty());
         // When it last sent is said of the Michi at this address.
         assert!(state(&backend)["sentAt"].is_i64());
-        assert!(set(&backend, Some("https://michi.example.com".into()), None, None).unwrap()["sentAt"].is_null());
+        assert!(set(&backend, Some("https://michi.example.com".into()), None).unwrap()["sentAt"].is_null());
+        // Without an address it's off.
+        set(&backend, None, Some(true)).unwrap();
+        assert_eq!(set(&backend, Some(String::new()), None).unwrap()["on"], false);
+        assert!(set(&backend, None, Some(true)).is_err() && test(&backend).is_err());
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -704,7 +685,7 @@ mod tests {
         let add = |note: i64| phone.call("phoneCardAdded", json!({ "episodeId": episode, "noteId": note })).unwrap();
         let cards = || lock(&michi.rows).keys().filter(|id| id.starts_with("card:")).count();
         // Off: the card is noted, and stays here.
-        set(&phone, Some(address.clone()), Some(KEY.into()), None).unwrap();
+        set(&phone, Some(address.clone()), None).unwrap();
         let before = now_ms();
         add(1_790_000_000_001);
         look(&phone);
@@ -712,7 +693,7 @@ mod tests {
 
         // On, but Michi has a problem: it's tried again, and is there once.
         *lock(&michi.instead) = Some((502, "Bad gateway".into(), None));
-        set(&phone, None, None, Some(true)).unwrap();
+        set(&phone, None, Some(true)).unwrap();
         look(&phone);
         assert_eq!((michi.sent(), cards()), (vec![1], 0));
         *lock(&michi.instead) = None;
@@ -809,24 +790,27 @@ mod tests {
         let (backend, dir) = library("refused");
         let (michi, address) = Michi::start();
         watch(&backend, 5, 1_700_000_000_000, 1300.0);
-        set(&backend, Some(address), Some("michi_revoked".into()), Some(true)).unwrap();
+        *lock(&michi.older) = true;
+        set_up(&backend, &address);
         look(&backend);
         assert_eq!(michi.sent().len(), 1);
         let said = state(&backend);
-        assert!(said["trouble"].as_str().unwrap().contains("doesn’t take this key") && said["nextAt"].is_null(), "{said}");
+        assert!(said["trouble"].as_str().unwrap().contains("is an older version") && said["nextAt"].is_null(), "{said}");
+        assert!(test(&backend).unwrap_err().to_string().contains("Update Michi"));
         watch(&backend, 6, 1_700_010_000_000, 1300.0);
         look(&backend);
         assert!(michi.sent().is_empty());
-        // The right key, and it goes on by itself.
-        set(&backend, None, Some(KEY.into()), None).unwrap();
+        // Updated and tested, and it goes on by itself.
+        *lock(&michi.older) = false;
+        test(&backend).unwrap();
         look(&backend);
         assert_eq!((michi.sent(), state(&backend)["trouble"].is_null()), (vec![2], true));
 
-        // What it says is shown, without the key should it say that.
-        *lock(&michi.instead) = Some((413, json!({ "error": format!("Too much from {KEY}.") }).to_string(), None));
+        // What it says is shown.
+        *lock(&michi.instead) = Some((413, json!({ "error": "Too much." }).to_string(), None));
         send_now(&backend).unwrap();
         look(&backend);
-        assert_eq!(state(&backend)["trouble"], "Michi refused it: Too much from ….");
+        assert_eq!(state(&backend)["trouble"], "Michi refused it: Too much.");
         // Another site that answers.
         *lock(&michi.instead) = Some((200, "<html>Welcome</html>".into(), None));
         send_now(&backend).unwrap();
@@ -837,8 +821,8 @@ mod tests {
         // A row it left out goes again with the next ones.
         *lock(&michi.instead) = None;
         *lock(&michi.problem) = Some("episodes_played 1: “started_at” is in the future. Check the device’s clock. It was left out.".into());
-        set(&backend, None, Some("michi_x".into()), None).unwrap();
-        set(&backend, None, Some(KEY.into()), None).unwrap();
+        set(&backend, Some(String::new()), None).unwrap();
+        set_up(&backend, &address);
         michi.sent();
         look(&backend);
         look(&backend);
@@ -853,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn the_key_goes_to_the_address_alone() {
+    fn what_you_watched_goes_to_the_address_alone() {
         let (backend, dir) = library("redirect");
         let (michi, address) = Michi::start();
         let (elsewhere, other) = Michi::start();
@@ -867,42 +851,50 @@ mod tests {
             assert!(test(&backend).is_err());
         }
         assert!(lock(&elsewhere.asked).is_empty());
-        // Testing asks whether it's Michi before it shows the key.
+        // Testing asks whether it's Michi, then what it has.
         *lock(&michi.instead) = None;
         lock(&michi.asked).clear();
-        assert_eq!(test(&backend).unwrap()["text"], "Michi takes the key. It has nothing from Telly yet.");
-        let asked: Vec<(String, bool)> = lock(&michi.asked).iter().map(|(path, bearer, _)| (path.clone(), bearer.is_some())).collect();
-        assert_eq!(asked, [("/api/v1/health".to_string(), false), ("/api/v1/ingest/status".to_string(), true)]);
+        assert_eq!(test(&backend).unwrap()["text"], "Michi answered. It has nothing from Telly yet.");
+        assert_eq!(*lock(&michi.asked), [("/api/v1/health".to_string(), 0), ("/api/v1/ingest/status".to_string(), 0)]);
         look(&backend);
-        assert_eq!(test(&backend).unwrap()["text"], "Michi takes the key. From Telly it has 1 entry on 1 day.");
+        assert_eq!(test(&backend).unwrap()["text"], "Michi answered. From Telly it has 1 entry on 1 day.");
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn the_key_is_shown_nowhere_and_in_no_backup() {
+    fn what_telly_0_18_0_saved_goes_on_without_its_key() {
         let (backend, dir) = library("key");
         let (michi, address) = Michi::start();
         watch(&backend, 5, 1_700_000_000_000, 1300.0);
-        set_up(&backend, &address);
+        watch(&backend, 6, 1_700_010_000_000, 1300.0);
+        let sent = &rows(&backend.log.path).unwrap()[0];
+        let saved = json!({
+            "address": address, "key": "michi_only-for-tests", "on": true, "sentAt": 1_700_002_000_000i64,
+            "trouble": { "text": "Michi doesn’t take this key: it’s wrong or was revoked.", "refused": true },
+            "sent": { sent.id.clone(): sent.stamp() },
+        });
+        let (path, dirs) = (backend.michi.path.clone(), backend.dirs.clone());
+        drop(backend);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, saved.to_string()).unwrap();
+
+        let backend = Backend::open(dirs).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("key"));
+        let said = state(&backend);
+        assert_eq!((&said["address"], &said["on"], &said["sentAt"], &said["trouble"]), (&json!(address), &json!(true), &json!(1_700_002_000_000i64), &Value::Null));
+        // Only what Michi hasn't got goes (the stand-in takes no request with a key).
         look(&backend);
-        assert_eq!(michi.sent(), [1]);
-        assert_eq!(state(&backend)["hasKey"], true);
-        for cmd in ["michi", "settings", "phoneSharing"] {
-            assert!(!backend.call(cmd, json!({})).unwrap().to_string().contains(KEY), "{cmd}");
-        }
+        assert_eq!((michi.sent(), state(&backend)["trouble"].is_null()), (vec![1], true));
+        // The address isn't in a backup.
         let zip = dir.join("backup.zip");
         crate::backup::back_up(&backend, &zip.to_string_lossy()).unwrap();
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&zip).unwrap()).unwrap();
         for i in 0..zip.len() {
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(&mut zip.by_index(i).unwrap(), &mut bytes).unwrap();
-            assert!(!bytes.windows(KEY.len()).any(|w| w == KEY.as_bytes()), "file {i} of the backup has the key");
+            assert!(!bytes.windows(address.len()).any(|w| w == address.as_bytes()), "file {i} of the backup has Michi's address");
         }
-        // Forgotten, it's gone from the disk too, and nothing goes.
-        assert_eq!(set(&backend, None, Some(String::new()), None).unwrap()["on"], false);
-        assert!(!std::fs::read_to_string(&backend.michi.path).unwrap().contains(KEY));
-        assert!(set(&backend, None, None, Some(true)).is_err());
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -923,8 +915,6 @@ mod tests {
         for wrong in ["http://localhost@example.com", "https://a:b@example.com", "ftp://example.com", "https://", "https://example.com/?a=b", "not an address"] {
             assert!(read(wrong).unwrap_err().contains("isn’t an address"), "{wrong}");
         }
-        assert!(read_key("michi_a b").is_err() && read_key("michi_…").is_err());
-        assert_eq!(read_key(" michi_abc\n").unwrap(), "michi_abc");
     }
 
     #[test]

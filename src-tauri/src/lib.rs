@@ -31,6 +31,7 @@ pub mod lookups;
 pub mod log;
 pub mod matching;
 pub mod media;
+pub mod michi;
 pub mod mining;
 pub mod names;
 pub mod nyaa;

@@ -81,6 +81,8 @@ export async function addPhoneCard(view: PlayerView, line: Line, f: Found): Prom
     [plan.fields.sentence]: sentence,
     [plan.fields.info]: plan.info,
   };
-  await invoke("plugin:telly|addCard", { model: plan.model, deck: plan.deck, tags: plan.tags, fields, media });
+  const { note } = await invoke<{ note: number }>("plugin:telly|addCard", { model: plan.model, deck: plan.deck, tags: plan.tags, fields, media });
+  // For the log, and Michi. The card is in Anki whether or not it could be noted.
+  await call("phoneCardAdded", { episodeId: view.episode.id, noteId: note }).catch(() => {});
   return { withClip: state.clips, app: state.app };
 }

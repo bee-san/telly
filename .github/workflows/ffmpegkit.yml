@@ -106,7 +106,7 @@ jobs:
           unzip -q "$aar" -d ../unpacked
           readelf="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           for abi in arm64-v8a x86_64; do
-            for library in avcodec avdevice avfilter avformat avutil ffmpegkit ffmpegkit_abidetect swresample swscale; do
+            for library in avcodec avdevice avfilter avformat avutil c++_shared ffmpegkit ffmpegkit_abidetect swresample swscale; do
               test -s "../unpacked/jni/$abi/lib$library.so"
             done
           done
@@ -134,7 +134,7 @@ jobs:
               echo "$(git -C "src/$library" remote get-url origin) $(git -C "src/$library" rev-parse HEAD)"
             done
             echo
-            echo "FFmpeg's configuration: ${configuration#*FFMPEG_CONFIGURATION }"
+            echo "FFmpeg's configuration, for x86_64: ${configuration#*FFMPEG_CONFIGURATION }"
           } > ../out/BUILD.txt
           cat ../out/BUILD.txt
           # Their licences, for the notices that go in the APK.

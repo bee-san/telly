@@ -19,3 +19,6 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# TellyPlugin.kt finds FFmpegKit by name, and FFmpegKit's own libraries call back into it.
+-keep class com.arthenica.ffmpegkit.** { *; }

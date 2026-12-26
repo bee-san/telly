@@ -155,9 +155,15 @@ jobs:
 
       - run: npm ci
 
+      # Without it, the phone's cards have no picture or audio. BUILD.txt says which .aar it is.
       - name: Clips on cards need FFmpegKit
         shell: bash
-        run: ls src-tauri/gen/android/app/libs/*.aar || echo "::warning::No FFmpegKit .aar in src-tauri/gen/android/app/libs, so this APK adds cards without their picture and audio."
+        run: |
+          cd src-tauri/gen/android/app
+          if ! sha=$(sha256sum libs/*.aar) || ! grep -qx "sha256: ${sha%% *}" libs/BUILD.txt; then
+            echo "::error::The FFmpegKit .aar that src-tauri/gen/android/app/libs/BUILD.txt names isn't beside it, so cards would have no picture or audio. docs/android.md says how it's built."
+            exit 1
+          fi
 
       # Downloads Hachidori and copies its dictionary engine, then builds the APK.
       - run: npm run android -- --target aarch64 --apk
@@ -179,6 +185,23 @@ jobs:
           fi
           mkdir -p dist-android
           cp "$apk" "dist-android/$name"
+
+      # FFmpegKit's libraries for a phone, and the class TellyPlugin.kt finds by name.
+      - name: The APK can cut clips
+        shell: bash
+        run: |
+          apk=$(find dist-android -name '*.apk')
+          files=$(unzip -Z1 "$apk")
+          for library in avcodec avdevice avfilter avformat avutil swresample swscale c++_shared ffmpegkit ffmpegkit_abidetect; do
+            if ! grep -qx "lib/arm64-v8a/lib$library.so" <<< "$files"; then
+              echo "::error::The APK has no lib/arm64-v8a/lib$library.so, so it can't cut cards' pictures and audio."
+              exit 1
+            fi
+          done
+          if ! "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" dex packages --defined-only "$apk" | grep -E '^M.*com\.arthenica\.ffmpegkit\.FFmpegKit .*executeWithArguments\(' ; then
+            echo "::error::The APK has no com.arthenica.ffmpegkit.FFmpegKit, so it can't cut cards' pictures and audio."
+            exit 1
+          fi
 
       - name: Keep the APK with the run
         uses: actions/upload-artifact@v7

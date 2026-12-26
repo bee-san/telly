@@ -1,0 +1,162 @@
+# Builds FFmpegKit for Telly for Android, which cuts cards' pictures and audio
+# with it (docs/android.md). FFmpegKitNext publishes no packages, so its .aar is
+# built here, from the commits below, and kept in src-tauri/gen/android/app/libs.
+#
+# It runs when this file changes, or by hand (Actions → FFmpegKit → Run
+# workflow), and leaves the .aar with the run, under Artifacts, with BUILD.txt:
+# what it was built from and its sha256. Nothing is put in Telly by itself:
+# commit both files to change the one Telly has.
+#
+# The libraries are what Telly's clips use (picture_args and audio_args in
+# src-tauri/src/clip.rs): SVT-AV1 and Opus to write them, dav1d to read AV1
+# episodes (FFmpeg reads the other kinds itself). All of it is LGPL or freer:
+# nothing here needs --enable-gpl.
+
+name: FFmpegKit
+
+on:
+  push:
+    paths:
+      - .github/workflows/ffmpegkit.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffmpegkit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FFMPEGKIT_VERSION: 9.0.2
+  FFMPEGKIT_COMMIT: 9f04bf1e3c97def70b98e198cb80a57b43ef5b45
+  # The NDK FFmpegKitNext is built and tested with (r27d).
+  NDK_VERSION: 27.3.13750724
+  # Telly's own minSdk.
+  API_LEVEL: 24
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: FFmpegKitNext's source
+        run: |
+          git init -q ffmpeg-kit-next
+          cd ffmpeg-kit-next
+          git remote add origin https://github.com/arthenica/ffmpeg-kit-next.git
+          git fetch -q --depth 1 origin "$FFMPEGKIT_COMMIT"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$FFMPEGKIT_COMMIT"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: The tools it's built with
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends autoconf automake libtool pkg-config gettext autopoint cmake meson ninja-build nasm yasm gperf texinfo rsync
+          yes 2>/dev/null | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-34" "build-tools;35.0.0" "ndk;$NDK_VERSION" "cmake;3.22.1" > /dev/null
+          {
+            echo "ANDROID_SDK_ROOT=$ANDROID_HOME"
+            echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION"
+          } >> "$GITHUB_ENV"
+
+      # arm64-v8a is every phone Telly's APK is for; x86_64 is the emulator's.
+      - name: Build
+        working-directory: ffmpeg-kit-next
+        run: ./android.sh --arch=arm64-v8a,x86-64 --api-level=$API_LEVEL --enable-lib-libsvtav1 --enable-lib-opus --enable-lib-dav1d --enable-lib-android-zlib
+
+      - name: Its log, when it fails
+        if: failure()
+        working-directory: ffmpeg-kit-next
+        run: |
+          tail -n 200 build.log
+          tail -n 60 src/ffmpeg/ffbuild/config.log || true
+
+      # Its scripts fetch each library by tag, which can be moved: these are the commits meant.
+      - name: Every library is the commit it should be
+        working-directory: ffmpeg-kit-next
+        run: |
+          while read -r library commit; do
+            got=$(git -C "src/$library" rev-parse HEAD)
+            echo "$library $got"
+            if [ "$got" != "$commit" ]; then echo "::error::$library was built from $got, not $commit"; exit 1; fi
+          done <<'EOF'
+          ffmpeg 946fcce07b6dcd0331c8cc609192aeff5e1924f8
+          libsvtav1 c04f951541ad600e0d9c10836f2ab7b9bc69816d
+          opus ddbe48383984d56acd9e1ab6a090c54ca6b735a6
+          dav1d b546257f770768b2c88258c533da38b91a06f737
+          cpu-features 81d13c49649f0714dd41fb56bb246398b6584085
+          EOF
+          git -C .tmp/source/config log -1 --format='config.guess and config.sub: %H'
+
+      - name: The .aar is what Telly needs
+        working-directory: ffmpeg-kit-next
+        run: |
+          mkdir -p ../out ../unpacked
+          aar="../out/ffmpeg-kit-next-$FFMPEGKIT_VERSION.aar"
+          cp "$(find prebuilt -name "ffmpeg-kit-next-$FFMPEGKIT_VERSION.aar")" "$aar"
+          unzip -q "$aar" -d ../unpacked
+          readelf="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for abi in arm64-v8a x86_64; do
+            for library in avcodec avdevice avfilter avformat avutil c++_shared ffmpegkit ffmpegkit_abidetect swresample swscale; do
+              test -s "../unpacked/jni/$abi/lib$library.so"
+            done
+          done
+          # Android 15 and later can run with 16 KB pages, which load only libraries aligned to them.
+          for so in ../unpacked/jni/*/*.so; do
+            for align in $("$readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }'); do
+              if (( align < 16384 )); then echo "::error::${so#../unpacked/} isn't aligned to 16 KB pages"; exit 1; fi
+            done
+          done
+          grep -q "minSdkVersion=\"$API_LEVEL\"" ../unpacked/AndroidManifest.xml
+          configuration=$(grep -m 1 '^#define FFMPEG_CONFIGURATION' src/ffmpeg/config.h)
+          for has in libsvtav1 libopus libdav1d; do grep -q -- "--enable-$has" <<< "$configuration"; done
+          if grep -Eq -- '--enable-(gpl|nonfree)' <<< "$configuration"; then echo "::error::FFmpeg was built with GPL or nonfree parts"; exit 1; fi
+          grep '^#define FFMPEG_LICENSE' src/ffmpeg/config.h
+          {
+            echo "FFmpegKitNext $FFMPEGKIT_VERSION, built by .github/workflows/ffmpegkit.yml"
+            echo
+            echo "sha256: $(sha256sum "$aar" | cut -d ' ' -f 1)"
+            echo "size: $(stat -c %s "$aar") bytes"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "ABIs: arm64-v8a x86_64, API level $API_LEVEL, NDK $NDK_VERSION"
+            echo
+            echo "https://github.com/arthenica/ffmpeg-kit-next $FFMPEGKIT_COMMIT"
+            for library in ffmpeg libsvtav1 opus dav1d cpu-features; do
+              echo "$(git -C "src/$library" remote get-url origin) $(git -C "src/$library" rev-parse HEAD)"
+            done
+            echo
+            echo "FFmpeg's configuration, for x86_64: ${configuration#*FFMPEG_CONFIGURATION }"
+          } > ../out/BUILD.txt
+          cat ../out/BUILD.txt
+          # Their licences, for the notices that go in the APK.
+          mkdir -p ../out/licences
+          cp LICENSE ../out/licences/ffmpeg-kit-next.txt
+          for library in ffmpeg libsvtav1 opus dav1d cpu-features; do
+            for file in "src/$library"/{LICENSE,COPYING,PATENTS,NOTICE,AUTHORS}*; do
+              if [ -f "$file" ]; then cp "$file" "../out/licences/$library-$(basename "$file")"; fi
+            done
+          done
+          ls -l ../out/licences
+          ls -l ../unpacked/jni/*/ ../unpacked/res/raw
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ffmpegkit
+          path: out
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ffmpegkit-log
+          path: ffmpeg-kit-next/build.log
+          if-no-files-found: ignore

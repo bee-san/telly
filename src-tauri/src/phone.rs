@@ -63,11 +63,38 @@ pub struct Phone {
     waiting: Mutex<VecDeque<(i64, Plays)>>,
     wake: Condvar,
     sharing: AtomicBool,
+    /// PC: the wrong codes tried since a phone last paired.
+    wrong: Mutex<Wrong>,
     /// Phone: the episodes being got from the PC, and how each is going.
     getting: Mutex<Vec<Getting>>,
     /// Phone: what its WebView said it plays, for the PC to go by.
     plays: Mutex<Plays>,
     get_wake: Condvar,
+}
+
+/// Wrong codes in a row, and until when no other is looked at.
+#[derive(Default)]
+struct Wrong {
+    count: u32,
+    until: Option<std::time::Instant>,
+}
+
+/// How many wrong codes are answered before a pause.
+const TRIES: u32 = 5;
+
+impl Wrong {
+    /// Counts a wrong code. Every fifth starts a pause: a minute, then twice the one before, up to an hour.
+    fn add(&mut self) {
+        self.count = self.count.saturating_add(1);
+        if self.count % TRIES == 0 {
+            let minutes = 1u64 << (self.count / TRIES - 1).min(6);
+            self.until = Some(std::time::Instant::now() + Duration::from_secs(minutes.min(60) * 60));
+        }
+    }
+
+    fn pausing(&self) -> bool {
+        self.until.is_some_and(|until| std::time::Instant::now() < until)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -338,12 +365,15 @@ fn answer(backend: &Backend, mut request: tiny_http::Request) {
     let path = percent_encoding::percent_decode_str(path).decode_utf8_lossy().into_owned();
     let token = header_value(request.headers(), "Authorization").and_then(|v| v.strip_prefix("Bearer ").map(str::to_string));
     let range = header_value(request.headers(), "Range");
-    let mut body = Vec::new();
-    let _ = request.as_reader().take(64 * 1024 * 1024).read_to_end(&mut body);
-    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let mut read = |most: u64| -> Value {
+        let mut body = Vec::new();
+        let _ = request.as_reader().take(most).read_to_end(&mut body);
+        serde_json::from_slice(&body).unwrap_or(Value::Null)
+    };
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     if parts == ["pair"] {
-        let reply = pair(backend, &body);
+        // Anyone on the network can ask this: a code and a name are short.
+        let reply = pair(backend, &read(4 * 1024));
         let _ = request.respond(match reply {
             Ok(v) => json_response(200, &v),
             Err(e) => json_response(403, &json!({ "error": format!("{e:#}") })),
@@ -354,6 +384,7 @@ fn answer(backend: &Backend, mut request: tiny_http::Request) {
         let _ = request.respond(json_response(401, &json!({ "error": "This phone isn’t paired with Telly on the PC. Pair it again with the code in Settings → Your phone." })));
         return;
     }
+    let body = read(64 * 1024 * 1024);
     let reply = match parts.as_slice() {
         ["hello"] => Ok(json!({ "name": computer_name() })),
         ["library"] => library(backend),
@@ -427,8 +458,14 @@ fn paired(backend: &Backend, token: Option<&str>) -> bool {
 }
 
 fn pair(backend: &Backend, body: &Value) -> Result<Value> {
+    // Held to the end, so codes tried at once are counted one by one.
+    let mut wrong = lock(&backend.phone.wrong);
+    if wrong.pausing() {
+        return Err(anyhow!("Too many wrong codes. Wait a while, then try the code Telly shows on the PC again."));
+    }
     let code = backend.db.setting_str(CODE);
     if code.is_empty() || body["code"].as_str().map(str::trim) != Some(code.as_str()) {
+        wrong.add();
         return Err(anyhow!("That isn’t the code Telly shows on the PC (Settings → Your phone)."));
     }
     let token = format!("{:016x}{:016x}", random(), random());
@@ -439,6 +476,7 @@ fn pair(backend: &Backend, body: &Value) -> Result<Value> {
     phones.retain(|p| p["phone"].as_str().or(p["name"].as_str()) != Some(phone.as_str()));
     phones.push(json!({ "token": token, "name": name, "phone": phone, "at": crate::util::now_ms() }));
     backend.db.set_setting(PHONES, &json!(phones))?;
+    *wrong = Wrong::default();
     Ok(json!({ "token": token, "name": computer_name() }))
 }
 
@@ -1324,6 +1362,68 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1), "it waited for the install");
         install.join().unwrap();
         drop(phone);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn guessing_the_code_is_stopped() {
+        let (pc, dir) = library("guessing");
+        pc.db.set_setting(CODE, &json!("123456")).unwrap();
+        let try_code = |code: &str| pair(&pc, &json!({ "code": code, "name": "Phone" })).map_err(|e| e.to_string());
+        // A few slips, then the right code: paired, and the slips are forgotten.
+        for _ in 1..TRIES {
+            assert!(try_code("000000").unwrap_err().contains("isn’t the code"));
+        }
+        assert!(try_code("123456").is_ok());
+        // Guess after guess: even the right code isn't looked at until the pause ends.
+        for _ in 0..TRIES {
+            assert!(try_code("000000").unwrap_err().contains("isn’t the code"));
+        }
+        assert!(try_code("123456").unwrap_err().contains("Too many"));
+        lock(&pc.phone.wrong).until = Some(std::time::Instant::now());
+        assert!(try_code("123456").is_ok());
+        // Each pause is twice the one before, up to an hour.
+        let mut wrong = Wrong::default();
+        let pauses: Vec<u64> = (0..8)
+            .map(|_| {
+                (0..TRIES).for_each(|_| wrong.add());
+                (wrong.until.unwrap() - std::time::Instant::now()).as_secs_f64().round() as u64 / 60
+            })
+            .collect();
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60]);
+        drop(pc);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stranger_on_the_network_cant_stop_telly() {
+        let (pc, dir) = library("stranger");
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        // JSON nested past serde_json's own limit (RUSTSEC-2026-0650), which ended the whole program.
+        let mut nested = "1".to_string();
+        for _ in 0..400 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120)).replace('\\', "\\u005c").replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        assert!(serde_json::from_str::<Value>(&nested).is_err());
+        for path in ["pair", "progress"] {
+            let sent = nested.clone();
+            let asking = std::thread::spawn(move || {
+                use std::io::Write;
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                write!(stream, "POST /{path} HTTP/1.1\r\nHost: pc\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", sent.len()).unwrap();
+                // Telly may answer before it's all sent.
+                let _ = stream.write_all(sent.as_bytes());
+                let mut reply = String::new();
+                let _ = stream.read_to_string(&mut reply);
+                reply
+            });
+            answer(&pc, server.recv().unwrap());
+            let reply = asking.join().unwrap();
+            assert!(reply.starts_with(if path == "pair" { "HTTP/1.1 403" } else { "HTTP/1.1 401" }), "{reply}");
+        }
+        drop(pc);
         let _ = std::fs::remove_dir_all(dir);
     }
 

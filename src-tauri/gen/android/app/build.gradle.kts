@@ -98,6 +98,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
     // FFmpegKit cuts cards' clips when its .aar is in app/libs (docs/android.md says how it's built).
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
+    // What FFmpegKit itself needs: a file in app/libs can't say.
+    implementation("com.arthenica:smart-exception-java:0.2.1")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.4")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")

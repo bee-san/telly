@@ -38,7 +38,11 @@ Publishing a release builds the APK on GitHub Actions (`.github/workflows/releas
 
 ## Clips on cards: FFmpegKit
 
-Cards' pictures and audio are cut with [FFmpegKitNext](https://github.com/arthenica/ffmpeg-kit-next), which publishes no packages. Build its Android `.aar` with SVT-AV1 and Opus (its `android.sh`, for arm64-v8a and x86_64) and commit it in `src-tauri/gen/android/app/libs/`; every build after, the release's included, has it. Without it, cards are added without their picture and audio.
+Cards' pictures and audio are cut on the phone with [FFmpegKitNext](https://github.com/arthenica/ffmpeg-kit-next), an FFmpeg for Android. Its `.aar` is in `src-tauri/gen/android/app/libs/`, so every build has it, the release's included, and there's nothing to build first. `release.yml` stops when the `.aar` isn't there, and again when the finished APK hasn't FFmpegKit's libraries for a phone.
+
+FFmpegKitNext publishes no packages, so `.github/workflows/ffmpegkit.yml` builds the `.aar` from the commits pinned in it, for arm64-v8a (phones) and x86_64 (the emulator), with SVT-AV1 and Opus, which write the clips, and dav1d, which reads AV1 episodes. `BUILD.txt` beside the `.aar` says what it was built from and its sha256. To update it, change the commits in the workflow and push that: the run leaves both files under Artifacts, to commit in place of these.
+
+`TellyPlugin.kt` finds FFmpegKit's classes by name, so `proguard-rules.pro` has a release build keep them. Nothing in the `.aar` is GPL-only (FFmpeg is LGPL 3 as it's built there), and the licences of all of it are in the APK as `assets/ffmpegkit-licences.txt`: change that with the `.aar`.
 
 ## What's different on the phone
 

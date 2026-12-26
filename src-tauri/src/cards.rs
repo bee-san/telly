@@ -28,6 +28,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -53,10 +54,17 @@ pub struct Queue {
     /// When each job may next be tried.
     not_before: Mutex<HashMap<i64, Instant>>,
     wake: Mutex<u64>,
+    /// Whether a card is being made right now.
+    working: AtomicBool,
     signal: std::sync::Condvar,
 }
 
 impl Queue {
+    /// Whether a card is being made right now.
+    pub fn working(&self) -> bool {
+        self.working.load(Ordering::Relaxed)
+    }
+
     pub fn poke(&self) {
         if let Ok(mut n) = self.wake.lock() {
             *n += 1;
@@ -341,7 +349,10 @@ pub fn worker(backend: &Backend) {
             if !due {
                 continue;
             }
-            match finish(backend, &job) {
+            backend.cards.working.store(true, Ordering::Relaxed);
+            let finished = finish(backend, &job);
+            backend.cards.working.store(false, Ordering::Relaxed);
+            match finished {
                 Ok(()) => {
                     let _ = backend.db.update_mine_job(job.id, "done", "", job.tries + 1);
                     backend.push_event("done", "Card ready", &job.sentence.replace('\n', " "), job.note_id, job.id);

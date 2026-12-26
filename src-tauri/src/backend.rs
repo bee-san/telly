@@ -180,6 +180,8 @@ pub struct Backend {
     pub phone: crate::phone::Phone,
     /// Your dictionaries on the phone, open for its lookups (lookups.rs).
     pub lookups: crate::lookups::Lookups,
+    /// Sending what you watched to Michi (michi.rs).
+    pub michi: crate::michi::Michi,
 }
 
 /// A folder Add media read, and what AniList makes of it.
@@ -627,6 +629,7 @@ impl Backend {
             let _ = db.set_setting(SETUP_DONE, &json!(true));
         }
         // What ffmpeg can do is asked once Telly is open (start): that takes a few seconds.
+        let michi = crate::michi::Michi::open(&dirs.local);
         let found = tools::find_files(&dirs.tools(), &dirs.models(), &db.setting_str("tools.ffmpeg"));
         Ok(Backend {
             db,
@@ -659,11 +662,14 @@ impl Backend {
             sheet: Mutex::new(None),
             phone: Default::default(),
             lookups: Default::default(),
+            michi,
         })
     }
 
     /// Starts the background work: getting shows ready and finishing cards.
     pub fn start(self: &Arc<Self>) {
+        // The PC and the phone each send what was played on them.
+        crate::michi::start(self.clone());
         // The phone plays what it got from the PC: the PC does the rest.
         #[cfg(target_os = "android")]
         {
@@ -1720,6 +1726,10 @@ impl Backend {
                 crate::library::look_now(self, arg(&args, "at")?)?;
                 crate::library::view(self)
             }
+            "michi" => Ok(crate::michi::state(self)),
+            "setMichi" => crate::michi::set(self, arg(&args, "address")?, arg(&args, "key")?, arg(&args, "on")?),
+            "testMichi" => crate::michi::test(self),
+            "sendToMichi" => crate::michi::send_now(self),
             "phoneSharing" => Ok(crate::phone::sharing_state(self)),
             "setPhoneSharing" => crate::phone::set_sharing(self, arg(&args, "on")?),
             "forgetPhones" => crate::phone::forget_phones(self),

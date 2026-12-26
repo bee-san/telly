@@ -1,6 +1,6 @@
 //! telly-log.sqlite, in %APPDATA%\Telly: what you watched, for Tidepool's
 //! Japanese log, which reads it read-only (WAL mode lets it read while Telly
-//! writes), and for Stats (stats.rs). Tidepool's tables hold counts only;
+//! writes), for Stats (stats.rs) and for Michi (michi.rs). Tidepool's tables hold counts only;
 //! lines_seen keeps each line whole, its text too, in case it's wanted
 //! (Telly makes no statistics of it).
 //!
@@ -25,6 +25,7 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 const MIGRATIONS: &[&str] = &["
@@ -135,6 +136,7 @@ pub struct Played {
 pub struct Log {
     conn: Mutex<Connection>,
     pub path: PathBuf,
+    changes: AtomicU64,
 }
 
 /// Who and what a sitting is about.
@@ -156,7 +158,17 @@ impl Log {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        Ok(Self { conn: Mutex::new(open_migrated_kept(path, MIGRATIONS)?), path: path.to_path_buf() })
+        Ok(Self { conn: Mutex::new(open_migrated_kept(path, MIGRATIONS)?), path: path.to_path_buf(), changes: AtomicU64::new(0) })
+    }
+
+    /// How many times something was added since Telly opened: what's sent on
+    /// from here (michi.rs) looks at the log again when it goes up.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst)
+    }
+
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
     }
 
     fn conn(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -171,6 +183,7 @@ impl Log {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10)",
             params![s.show_id, s.title, s.native, s.anilist_id, s.episode, at, subtitles as i64, s.episode_id, s.subs_file, s.subs_detail],
         )?;
+        self.changed();
         Ok(conn.last_insert_rowid())
     }
 
@@ -211,6 +224,7 @@ impl Log {
             params![session, at, seconds, lines.len() as i64, chars, subtitles as i64],
         )?;
         tx.commit()?;
+        self.changed();
         Ok(())
     }
 
@@ -219,6 +233,7 @@ impl Log {
             "INSERT INTO cards_mined (note_id, show_title, anilist_id, episode, mined_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![note_id, title, anilist_id, episode, at],
         )?;
+        self.changed();
         Ok(())
     }
 

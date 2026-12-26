@@ -15,7 +15,7 @@
 - [Getting started](#-getting-started): installing, the first time it opens, running it from source, Hachidori in Telly
 - [Keys](#%EF%B8%8F-keys)
 - [Explain and Previously on](#-explain-and-previously-on) · [Filters](#-filters) · [Character names](#-character-names) · [Premining](#-premining)
-- [Seasons and movies](#%EF%B8%8F-seasons-and-movies) · [Searching shows and lines](#-searching-shows-and-lines) · [Recommended](#-recommended) · [Downloading](#%EF%B8%8F-downloading) · [Stats](#-stats) · [Your AniList list](#-your-anilist-list)
+- [Seasons and movies](#%EF%B8%8F-seasons-and-movies) · [Searching shows and lines](#-searching-shows-and-lines) · [Recommended](#-recommended) · [Downloading](#%EF%B8%8F-downloading) · [Stats](#-stats) · [Your AniList list](#-your-anilist-list) · [Sending what you watch to Michi](#-sending-what-you-watch-to-michi)
 - [How subtitles are matched](#-how-subtitles-are-matched) · [Machine-made subtitles](#-machine-made-subtitles) · [Getting a library ready](#-getting-a-library-ready)
 - [When your rips move](#-when-your-rips-move) · [Backing up, and moving to another computer](#-backing-up-and-moving-to-another-computer) · [Where things go](#-where-things-go)
 - [Developing](#-developing) · [Built on](#-built-on) · [Licence](#-licence)
@@ -373,6 +373,22 @@ In **Settings → Keys and accounts**, **Get a token** opens AniList, which show
 - If AniList can't be reached, Telly tries again every 10 minutes, and Settings says why it failed.
 - **Recommended** goes on what's on your list, except what you only plan to watch, and leaves it out of its picks ([Recommended](#-recommended) says how each counts). A copy of the list, with each anime's status and your score, is kept, fetched again when Telly starts, when you sign in and after Telly updates it.
 
+## 🧭 Sending what you watch to Michi
+
+Michi is a study tracker on a server of your own. **Settings → Backup and your data → Michi** sends it what you watch in Telly; on the phone it's at the end of **Settings**. It's off until you turn it on.
+
+1. Make a device key on Michi's server (`michi token add "Telly on my PC"`), one for each device.
+2. Enter Michi's address (`https://michi.example.com`) and the key. The address has to be https, except for a Michi on the same device (`http://localhost:27800`).
+3. **Test connection** asks whether Michi is there and takes the key, and sends nothing you watched. Then turn on **Send what you watch to Michi**.
+
+Everything in Telly's log goes the first time, then only what's new or changed: a little after you leave the player, never while an episode is open in it or a card is being made. **Send now** sends everything again, in case Michi is missing some: it counts nothing twice.
+
+- **What is sent:** for each sitting its number in the log, the show's title, the episode, when it began and ended, the seconds played, and how many lines and characters played; for each card its note's number in Anki, the show's title, the episode and when it was finished. The text of the lines, your subtitles and your files' names aren't.
+- **When Michi can't be reached** (yours may answer only while Tailscale is connected), nothing is lost: Telly tries again after 1 minute, then 2, 4 and so on up to an hour, and when it opens again. When Michi refuses something, a revoked key, say, Settings says what to do, and Telly waits until you change it or press Send now.
+- **The PC and the phone** each send what was played on them, with a key of their own, so nothing counts twice. Cards added on the phone aren't in its log, so they aren't sent.
+- **The key** goes to that address alone, also when it leads to another one. Telly doesn't show it again, and it isn't in Telly's backups or in Android's: on a new device, make a new one.
+- **Restoring an older backup**, or deleting the log, takes nothing out of Michi. Delete it there.
+
 ## 🎯 How subtitles are matched
 
 Telly tries every file Jimaku has that could be the episode's, syncs each to the episode, and keeps the one that fits best. Jimaku has a show under its AniList entry, or a drama or film under its TMDB entry; a show with neither is looked for by its name, among Jimaku's live action as well as its anime.
@@ -465,7 +481,7 @@ Telly for Android plays episodes your PC got ready, anywhere, with or without a 
 
 **On the phone:** **Get from PC** finds Telly on your Wi-Fi, or takes the address Settings shows, and pairs with the code once. It lists your shows; tick the episodes you want (**Pick the next 3** ticks the next three you haven't watched) and **Get**. The phone tells the PC what it plays, and each episode goes over as it is when the phone plays it, it's an MP4 and it has only the Japanese audio, with nothing converted. Otherwise the PC copies it into an MP4 in seconds with the Japanese audio alone (an MKV opened part-way through freezes on Android), converts that audio to AAC when the phone doesn't play it (Android plays no AC-3, E-AC-3 or DTS: such an episode would be silent), and converts the picture, on your graphics card, only for a phone that can't play it. A copy that stops carries on where it stopped, and the PC deletes a copy it made once the phone has it, or a week after making it if the phone hasn't come for it (getting the episode again makes it again), and every one when you Forget the phones; your rips are only read. An episode the PC hasn't got ready yet is got ready first, and the phone copies the others meanwhile. One the PC couldn't get ready (it wouldn't convert) is copied from its rip all the same, as the phone may play what the PC can't, and when that fails too the phone says why and gets the rest.
 
-The phone's Library has only what it got: what you're watching first, then every show with its episodes, which are on the phone, and which are being got. **Remove** deletes the phone's copy; it stays on your PC. Watched copies stay until the phone needs the room for new ones, the longest-watched going first. **Settings**, beside Get from PC, has the phone's own subtitle size and place, whether characters' names are coloured, and Settings → Playing's episode choices and Previously on's, as your PC's Settings has them; the rest it takes from your PC.
+The phone's Library has only what it got: what you're watching first, then every show with its episodes, which are on the phone, and which are being got. **Remove** deletes the phone's copy; it stays on your PC. Watched copies stay until the phone needs the room for new ones, the longest-watched going first. **Settings**, beside Get from PC, has the phone's own subtitle size and place, whether characters' names are coloured, and Settings → Playing's episode choices and Previously on's, as your PC's Settings has them, and [Michi](#-sending-what-you-watch-to-michi); the rest it takes from your PC.
 
 Telly for Android is on each [release](https://github.com/bee-san/telly/releases/latest) beside the Windows installer, as `Telly_<version>_android.apk`. Once a day the phone asks GitHub what the latest release is, as the PC does, and when that's newer its Library says **Telly 0.14.0 is out**. **Install Telly 0.14.0** downloads the release's APK and Android asks you to update; the first time, it asks you to let Telly install apps, then press Install again. Your phone's episodes and where you got to stay as they are.
 
@@ -511,7 +527,7 @@ On the cards over the player (the end of an episode, Previously on, a video that
 
 ## 💾 Backing up, and moving to another computer
 
-**Settings → Backup and your data → Back up…** saves one file (a .zip) with what Telly can't make again: your shows, where you are in each and what you watched, your settings, the subtitles with your choices and nudges, Tidepool's log, the words you know and your AniList list. It can be made while Telly is busy: each database is copied whole as it is at that moment. Telly's copies of episodes, covers, the seek bar's pictures, line search's index, recommendations and the character dictionary aren't in it, as Telly makes them again, and nor are your rips. A backup holds your Jimaku and OpenRouter keys and your AniList token, so keep it where only you can open it.
+**Settings → Backup and your data → Back up…** saves one file (a .zip) with what Telly can't make again: your shows, where you are in each and what you watched, your settings, the subtitles with your choices and nudges, Tidepool's log, the words you know and your AniList list. It can be made while Telly is busy: each database is copied whole as it is at that moment. Telly's copies of episodes, covers, the seek bar's pictures, line search's index, recommendations and the character dictionary aren't in it, as Telly makes them again, and nor are your rips. A backup holds your Jimaku and OpenRouter keys and your AniList token, so keep it where only you can open it. Your key to Michi isn't in it.
 
 **Restore…**, in the same place, or **Restore its backup…** on the first screen of the setup on a new install, says what's in a backup (which Telly made it, when, and how many shows and episodes) before anything changes. **Restore and restart** puts it in place of the library here, and Telly starts again into it:
 
@@ -535,6 +551,7 @@ On the cards over the player (the end of an episode, Previously on, a video that
 | `%LOCALAPPDATA%\Telly\recommended.json` | what AniList's users recommend for each of your shows, kept for a week |
 | `%LOCALAPPDATA%\Telly\anilist-list.json` | the anime on your AniList list, with each one's status and your score, once you've signed in |
 | `%LOCALAPPDATA%\Telly\libraries-passed-over.json` | the videos in your libraries' folders that Telly looked at and didn't add, or that you removed |
+| `%LOCALAPPDATA%\Telly\michi` | Michi's address, your key to it, and what it has already been sent |
 | `%LOCALAPPDATA%\Telly\torrents` | the downloads, how far each got, and the torrent network's nodes Telly knows |
 | Your libraries' folders (Settings → Library and downloads) | downloads of the shows you said they were, each [in its place](#%EF%B8%8F-downloading) |
 | `Downloads\Telly` in your home folder | new shows' downloads that no library takes, a folder each (Settings → Library and downloads can choose another) |

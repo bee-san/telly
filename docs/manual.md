@@ -383,9 +383,9 @@ Michi is a study tracker on a server of your own. **Settings → Backup and your
 
 Everything in Telly's log goes the first time, then only what's new or changed: a little after you leave the player, never while an episode is open in it or a card is being made. **Send now** sends everything again, in case Michi is missing some: it counts nothing twice.
 
-- **What is sent:** for each sitting its number in the log, the show's title, the episode, when it began and ended, the seconds played, and how many lines and characters played; for each card its note's number in Anki, the show's title, the episode and when it was finished. The text of the lines, your subtitles and your files' names aren't.
+- **What is sent:** for each sitting its number in the log, the show's title, the episode, when it began and ended, the seconds played, and how many lines and characters played; for each card its note's number in Anki, the show's title, the episode and when it was finished (on the phone, added). The text of the lines, your subtitles and your files' names aren't.
 - **When Michi can't be reached** (yours may answer only while Tailscale is connected), nothing is lost: Telly tries again after 1 minute, then 2, 4 and so on up to an hour, and when it opens again. When Michi refuses something, a revoked key, say, Settings says what to do, and Telly waits until you change it or press Send now.
-- **The PC and the phone** each send what was played on them, with a key of their own, so nothing counts twice. Cards added on the phone aren't in its log, so they aren't sent.
+- **The PC and the phone** each send what was played and which cards were made on them, with a key of their own, so nothing counts twice. A card that both know is the same note in Anki, and counts once. Cards added on the phone with Telly 0.18.0 or earlier aren't sent, as it kept no record of them.
 - **The key** goes to that address alone, also when it leads to another one. Telly doesn't show it again, and it isn't in Telly's backups or in Android's: on a new device, make a new one.
 - **Restoring an older backup**, or deleting the log, takes nothing out of Michi. Delete it there.
 

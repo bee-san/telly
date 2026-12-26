@@ -1752,6 +1752,7 @@ impl Backend {
             }
             "phoneLibrary" => crate::phone::phone_library(self),
             "phoneCardPlan" => crate::phone::card_plan(self, arg(&args, "episodeId")?, arg(&args, "start")?, arg(&args, "end")?, &arg::<String>(&args, "text")?),
+            "phoneCardAdded" => crate::phone::card_added(self, arg(&args, "episodeId")?, arg(&args, "noteId")?),
             "phoneLookUp" => crate::lookups::look_up(self, &arg::<String>(&args, "text")?, arg::<Option<usize>>(&args, "max")?.unwrap_or(6)),
             "pauseDownload" => {
                 torrents::pause(self, arg(&args, "id")?, arg(&args, "paused")?)?;

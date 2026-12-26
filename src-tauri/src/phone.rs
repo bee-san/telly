@@ -1160,6 +1160,15 @@ pub fn card_plan(backend: &Backend, episode_id: i64, start: f64, end: f64, text:
     }))
 }
 
+/// Notes in the log a card AnkiDroid took from an episode on the phone, as
+/// cards.rs notes the PC's: its note's number in Anki, its show, episode and time.
+pub fn card_added(backend: &Backend, episode_id: i64, note_id: i64) -> Result<Value> {
+    let episode = backend.db.episode(episode_id)?.ok_or_else(|| anyhow!("That episode isn’t on the phone any more"))?;
+    let show = backend.db.show(episode.show_id)?.ok_or_else(|| anyhow!("That show isn’t on the phone any more"))?;
+    backend.log.card(note_id, &show.title, show.anilist_id, episode.number, crate::util::now_ms())?;
+    Ok(Value::Null)
+}
+
 /// Gives the PC what changed on the phone since last time, and takes in
 /// what changed on the PC for the shows the phone has.
 pub fn sync(backend: &Backend) -> Result<Value> {

@@ -11,7 +11,8 @@
 //!                    the episode and its subtitle file, the nudge, the video's
 //!                    time and speed (as Rubi's history.csv keeps a game's lines);
 //!                    the sitting's row has the episode's ID and subtitle file
-//!   cards_mined      each card Telly finished, with the show and episode
+//!   cards_mined      each card Telly finished, or on the phone added to
+//!                    AnkiDroid, with the show and episode
 //!
 //! lines_seen_exstatic is lines_seen as GameSentenceMiner's ExStatic lines
 //! CSV has them (uuid, given_identifier, name, line, time), for its importer.

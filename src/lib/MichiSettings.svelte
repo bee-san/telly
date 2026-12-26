@@ -78,8 +78,8 @@
 <section class="group" id="michi">
   <h3>Michi</h3>
   <p class="lede">
-    Michi is a study tracker on a server of your own. Telly can send it what you watch on this {onPhone ? "phone" : "PC"}: each sitting’s show and episode, when it began and ended, the time it played, and how many lines and characters played{onPhone ? "" : ", and each card’s number in Anki, show, episode and time"}. The text of the lines isn’t sent.
-    {onPhone ? "Your PC sends what you watch there itself, with a key of its own. Cards added on the phone aren’t sent." : "Telly on your phone sends what you watch there itself, with a key of its own."}
+    Michi is a study tracker on a server of your own. Telly can send it what you watch on this {onPhone ? "phone" : "PC"}: each sitting’s show and episode, when it began and ended, the time it played, and how many lines and characters played, and each card’s number in Anki, show, episode and time. The text of the lines isn’t sent.
+    {onPhone ? "Your PC sends what you watch there itself, with a key of its own. Cards added on the phone with Telly 0.18.0 or earlier aren’t sent, as it kept no record of them." : "Telly on your phone sends what you watch there itself, with a key of its own."}
   </p>
   <div class="card">
     <label class="row tall">

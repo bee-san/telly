@@ -4,8 +4,10 @@
 //! It's read from telly-log.sqlite (log.rs): each sitting's show, episode,
 //! times, lines and characters, and each card's show, episode and time. The
 //! text of the lines isn't read. This computer's Telly and your phone's each
-//! keep a log of what was played there alone, and each sends its own, so
-//! nothing is counted twice.
+//! keep a log of what was played and which cards were made there alone, and
+//! each sends its own, so nothing is counted twice. A card in both logs (added
+//! on the phone, then given another line on the PC with M) is the same note in
+//! Anki, and Michi knows a card by its note.
 //!
 //! The first time everything goes, then what's new or changed, while nothing
 //! plays and no card is being made. Michi may be out of reach for days (it can
@@ -686,6 +688,63 @@ mod tests {
         assert!(set(&backend, Some("https://michi.example.com".into()), None, None).unwrap()["sentAt"].is_null());
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_card_added_on_the_phone_counts_once() {
+        let (michi, address) = Michi::start();
+        let device = |name: &str| {
+            let (backend, dir) = library(name);
+            let episodes = vec![crate::db::NewEpisode { number: 5, path: "5.mkv".into(), size: 1, duration: 1400.0 }];
+            let show = backend.db.add_show(&crate::db::NewShow { folder: "Show".into(), title: "Yuru Camp".into(), episodes, ..Default::default() }).unwrap();
+            let episode = backend.db.episodes(show).unwrap()[0].id;
+            (backend, dir, episode)
+        };
+        let (phone, phone_dir, episode) = device("phone-cards");
+        let add = |note: i64| phone.call("phoneCardAdded", json!({ "episodeId": episode, "noteId": note })).unwrap();
+        let cards = || lock(&michi.rows).keys().filter(|id| id.starts_with("card:")).count();
+        // Off: the card is noted, and stays here.
+        set(&phone, Some(address.clone()), Some(KEY.into()), None).unwrap();
+        let before = now_ms();
+        add(1_790_000_000_001);
+        look(&phone);
+        assert!(lock(&michi.asked).is_empty());
+
+        // On, but Michi has a problem: it's tried again, and is there once.
+        *lock(&michi.instead) = Some((502, "Bad gateway".into(), None));
+        set(&phone, None, None, Some(true)).unwrap();
+        look(&phone);
+        assert_eq!((michi.sent(), cards()), (vec![1], 0));
+        *lock(&michi.instead) = None;
+        lock(&phone.michi.now).next_at = 0;
+        look(&phone);
+        assert_eq!((michi.sent(), cards()), (vec![1], 1));
+        // It says what a card from the PC says, and nothing else.
+        let mut card = lock(&michi.rows)["card:1790000000001"].clone();
+        let at = card.as_object_mut().unwrap().remove("mined_at").unwrap().as_i64().unwrap();
+        assert!((before..=now_ms()).contains(&at));
+        assert_eq!(card, json!({ "table": "cards_mined", "note_id": 1_790_000_000_001i64, "show_title": "Yuru Camp", "episode": 5 }));
+        // Only a new one goes by itself. Send now sends both, and there are still two.
+        add(1_790_000_000_002);
+        look(&phone);
+        assert_eq!((michi.sent(), cards()), (vec![1], 2));
+        send_now(&phone).unwrap();
+        look(&phone);
+        assert_eq!((michi.sent(), cards()), (vec![2], 2));
+
+        // The PC has the first one in its log too, and sends it.
+        let (pc, pc_dir, _) = device("pc-cards");
+        pc.log.card(1_790_000_000_001, "Yuru Camp", None, 5, now_ms()).unwrap();
+        set_up(&pc, &address);
+        look(&pc);
+        assert_eq!((michi.sent(), cards()), (vec![1], 2));
+        // One from an episode the phone doesn't have isn't noted.
+        assert!(phone.call("phoneCardAdded", json!({ "episodeId": 99, "noteId": 3 })).is_err());
+        look(&phone);
+        assert!(michi.sent().is_empty());
+        drop((phone, pc));
+        let _ = std::fs::remove_dir_all(phone_dir);
+        let _ = std::fs::remove_dir_all(pc_dir);
     }
 
     #[test]

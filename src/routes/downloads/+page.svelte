@@ -23,6 +23,10 @@
   let choosing = $state.raw<{ what: string; go: (library: number | null) => void } | null>(null);
   /** Telly couldn't work out where the AniList entry's download goes. */
   let placeFailed = $state(false);
+  /** Telly is working out where the entry's downloads go (another library was chosen): a download pressed meanwhile waits for it. */
+  let placing = $state(false);
+  /** Which ask of where it goes is the latest: an older one's answer, coming after, is let go. */
+  let placeRun = 0;
   /** The release whose show is being asked. */
   let asking = $state.raw<Release | null>(null);
 
@@ -114,11 +118,6 @@
       if (forEntry) placeEntry();
     });
   });
-
-  /** Telly is working out where the entry's downloads go (another library was chosen): a download pressed meanwhile waits for it. */
-  let placing = $state(false);
-  /** Which ask of where it goes is the latest: an older one's answer, coming after, is let go. */
-  let placeRun = 0;
 
   /** Asks where the AniList entry's download goes: in its usual library, or `library`. */
   function placeEntry(library?: number) {

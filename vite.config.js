@@ -1,6 +1,5 @@
 import { defineConfig } from "vite";
 import { sveltekit } from "@sveltejs/kit/vite";
-// @ts-expect-error type error without @types/node package
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
@@ -31,4 +30,6 @@ export default defineConfig(() => ({
   },
   // Telly's tests are beside what they test in src; Hoshidicts' source in src-tauri/vendor has its own.
   test: { include: ["src/**/*.test.ts"] },
+  // A test that opens a page needs the Svelte that runs in a browser, not the server's.
+  resolve: process.env.VITEST ? { conditions: ["browser"] } : undefined,
 }));

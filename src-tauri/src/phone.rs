@@ -725,6 +725,8 @@ fn ask(backend: &Backend, path: &str, body: Option<&Value>) -> Result<Value> {
     if status != 200 {
         return Err(anyhow!("{}", value["error"].as_str().unwrap_or("The PC said no")));
     }
+    // It knows this phone, whatever it said to a question asked before pairing again.
+    backend.phone.forgotten.store(false, Ordering::SeqCst);
     Ok(value)
 }
 
@@ -1551,6 +1553,11 @@ mod tests {
         // It still has the PC's address, to pair again there.
         assert_eq!((&state(&phone)["forgotten"], &state(&phone)["pc"]["address"]), (&json!(true), &json!(address)));
         pair_with(&phone, &address, &pc.db.setting_str(CODE)).unwrap();
+        assert!(ask(&phone, "hello", None).is_ok());
+        assert_eq!(state(&phone)["forgotten"], false);
+
+        // A question from before pairing again, refused only now, is forgotten at the next answer.
+        phone.phone.forgotten.store(true, Ordering::SeqCst);
         assert!(ask(&phone, "hello", None).is_ok());
         assert_eq!(state(&phone)["forgotten"], false);
 

@@ -45,7 +45,8 @@
       await load();
       if (asked) toast({ key: "sync", state: "done", title: "Up to date with your PC", text: "Where you got to is on the PC, and the PC’s on the phone." });
     } catch (e) {
-      if (asked) toast({ key: "sync", state: "failed", title: "Your PC isn’t reachable", text: errorText(e) });
+      await load();
+      if (asked) toast({ key: "sync", state: "failed", title: lib?.state.forgotten ? "This phone isn’t paired any more" : "Your PC isn’t reachable", text: errorText(e) });
     } finally {
       syncing = false;
     }

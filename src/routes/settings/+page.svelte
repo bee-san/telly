@@ -97,14 +97,14 @@
   }
 
   /** Settings → Your phone (phone.rs). */
-  let phone = $state<{ on: boolean; listening: boolean; code: string; addresses: string[]; phones: { name: string; at: number }[] } | null>(null);
+  let phone = $state<{ on: boolean; listening: boolean; code: string; addresses: string[]; phones: { id: string; name: string; at: number }[] } | null>(null);
   async function setPhone(on: boolean) {
     phone = await call("setPhoneSharing", { on });
     // The server takes a moment to start listening.
     setTimeout(async () => (phone = await call("phoneSharing")), 3500);
   }
-  async function forgetPhones() {
-    phone = await call("forgetPhones");
+  async function forgetPhone(id: string) {
+    phone = await call("forgetPhone", { id });
   }
 
   onMount(() => {
@@ -1007,18 +1007,18 @@
             </label>
             {#if phone?.on}
               <div class="row">
-                <span class="what"><b>Pair a phone with this code</b><small>In Telly on your phone, Get from PC asks for it.{#if phone.addresses.length} If the phone doesn’t find this PC, type {phone.addresses.length === 1 ? "its address" : "one of its addresses"}: {phone.addresses.join(", ")}.{/if}</small></span>
+                <span class="what"><b>Pair a phone with this code</b><small>In Telly on your phone, Get from PC asks for it.{#if phone.addresses.length}{" "}If the phone doesn’t find this PC, type {phone.addresses.length === 1 ? "its address" : "one of its addresses"}: {phone.addresses.join(", ")}.{/if}</small></span>
                 <b class="mono code">{phone.code}</b>
               </div>
               {#if !phone.listening}
                 <div class="row"><span class="what"><small>Starting… If this stays, another program may have port 8775.</small></span></div>
               {/if}
-              {#if phone.phones.length}
+              {#each phone.phones as p (p.id)}
                 <div class="row">
-                  <span class="what"><b>Paired: {phone.phones.map((p) => p.name).join(", ")}</b><small>Forgetting them makes each pair again with the code.</small></span>
-                  <button type="button" class="btn quiet" onclick={forgetPhones}>Forget</button>
+                  <span class="what"><b>{p.name}</b><small>Paired {new Date(p.at).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" })}. Forgetting it also changes the code above{phone.phones.length > 1 ? "; the others stay paired" : ""}.</small></span>
+                  <button type="button" class="btn quiet" aria-label={`Forget ${p.name}`} onclick={() => forgetPhone(p.id)}>Forget</button>
                 </div>
-              {/if}
+              {/each}
             {/if}
           </div>
         </section>

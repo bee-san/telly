@@ -55,12 +55,13 @@ jobs:
 
       - run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked --no-run
 
-      # Kanaria runs in sherpa-onnx's DLLs, which its build puts in target/debug. The tests run
-      # from target/debug/deps, and Windows looks in System32 (which has an older onnxruntime.dll
-      # of its own) before PATH, so they go beside the tests too.
+      # Kanaria runs in sherpa-onnx's DLLs. The tests run from target/debug/deps, and Windows
+      # looks in System32 (which has an older onnxruntime.dll of its own) before PATH, so they go
+      # beside the tests. They come from the folder fetched above: sherpa-onnx's build puts them
+      # in target/debug only when it runs, which it doesn't when the Rust cache has it already.
       - name: sherpa-onnx's DLLs beside the tests
         shell: bash
-        run: cp src-tauri/target/debug/onnxruntime*.dll src-tauri/target/debug/sherpa-onnx-*.dll src-tauri/target/debug/deps/
+        run: cp "$(cygpath -u "$SHERPA_ONNX_LIB_DIR")"/*.dll src-tauri/target/debug/deps/
 
       # Kanaria's model and a clip of Japanese speech, so a test hears it (kanaria.rs).
       - uses: actions/cache@v6

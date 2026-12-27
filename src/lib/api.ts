@@ -160,9 +160,10 @@ export interface Newer {
   version: string;
   /** Its page on GitHub. */
   page: string;
-  /** Its installer, once it's built, and its size in bytes. */
+  /** Its installer, once it's built, with its size in bytes and its checksum. */
   installer: string | null;
   size: number | null;
+  digest: string | null;
 }
 
 export interface DownloadSummary {

@@ -242,10 +242,10 @@ class TellyPlugin(private val activity: Activity) : Plugin(activity) {
     }
     Thread {
       try {
-        // Shared from the cache, the folder FileProvider lends out (file_paths.xml).
+        // Shared from the cache, the folder FileProvider lends out (file_paths.xml). The one downloaded stays, for
+        // another go without the internet, until a Telly that new is installed (update.rs).
         val file = File(File(activity.cacheDir, "update").apply { deleteRecursively(); mkdirs() }, "Telly.apk")
         kept.copyTo(file, overwrite = true)
-        kept.delete()
         val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
         val install = Intent(Intent.ACTION_VIEW)
           .setDataAndType(uri, "application/vnd.android.package-archive")

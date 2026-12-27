@@ -10,6 +10,7 @@
   import { onSecond, second, showSecond } from "$lib/second.svelte";
   import { app } from "$lib/state.svelte";
   import { toast } from "$lib/toast-store.svelte";
+  import { insteadText, newestNow } from "$lib/update";
 
   let lib = $state<PhoneLibrary | null>(null);
   let error = $state("");
@@ -17,7 +18,8 @@
   let syncing = $state(false);
   /** A newer Telly that's out, once GitHub has said so. */
   let newer = $state.raw<Newer | null>(null);
-  let updating = $state(false);
+  /** What Install is doing, while it is. */
+  let updating = $state("");
   /** Whether a sync also gets the next episodes of what you're watching. */
   let autoGet = $state(true);
 
@@ -104,17 +106,21 @@
     }
   }
 
-  /** Downloads the newer Telly and hands it to Android's installer, which asks you to update. */
-  async function installNewer() {
-    if (!newer) return;
-    updating = true;
+  /** Downloads the newest Telly and hands it to Android's installer, which asks you to update. */
+  async function installNewer(offered: Newer) {
+    updating = "Checking…";
     try {
-      const { apk } = await call<{ apk: string }>("installUpdate");
+      const found = await newestNow(offered);
+      newer = found.newer;
+      if (found.instead) toast({ key: "update", state: "working", title: `Downloading Telly ${newer.version}`, text: insteadText(newer, offered) }, 8000);
+      updating = "Downloading…";
+      const { apk, version } = await call<{ apk: string; version: string }>("installUpdate");
+      if (version !== newer.version) toast({ key: "update", state: "failed", title: `Telly ${newer.version} didn’t download`, text: `Telly ${version} was here already, so Android installs that one. Install ${newer.version} after it.` });
       await invoke("plugin:telly|installApk", { path: apk });
     } catch (e) {
-      toast({ key: "update", state: "failed", title: `Telly ${newer.version} isn’t installed`, text: errorText(e) });
+      toast({ key: "update", state: "failed", title: `Telly ${newer?.version ?? offered.version} isn’t installed`, text: errorText(e) });
     } finally {
-      updating = false;
+      updating = "";
     }
   }
 
@@ -144,7 +150,8 @@
     <div class="newer">
       <span>Telly {newer.version} is out{newer.size ? ` (${bytes(newer.size)})` : ""}</span>
       {#if newer.installer}
-        <button type="button" class="btn primary" disabled={updating} onclick={installNewer}>{updating ? "Downloading…" : `Install Telly ${newer.version}`}</button>
+        {@const offered = newer}
+        <button type="button" class="btn primary" disabled={!!updating} onclick={() => installNewer(offered)}>{updating || `Install Telly ${newer.version}`}</button>
       {:else}
         <span class="muted">Its APK is still being built</span>
       {/if}

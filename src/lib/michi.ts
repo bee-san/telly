@@ -29,5 +29,5 @@ export function michiStatus(m: MichiState, now = Date.now(), locale?: string): {
   if (m.trouble && m.refused) return { state: "bad", text: `${m.trouble} Telly waits until you change that or press Send now.` };
   if (m.trouble) return { state: "warn", text: m.nextAt ? `${m.trouble} Telly tries again ${when(m.nextAt, now, locale)}.` : m.trouble };
   if (last) return { state: "ok", text: last };
-  return { state: "off", text: "Nothing sent yet. It goes while nothing plays." };
+  return { state: "off", text: "Nothing sent yet. It goes by itself." };
 }

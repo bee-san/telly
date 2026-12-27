@@ -12,7 +12,7 @@ describe("Michi's status", () => {
   });
 
   it("says when it last sent", () => {
-    expect(status({})).toEqual({ state: "off", text: "Nothing sent yet. It goes while nothing plays." });
+    expect(status({})).toEqual({ state: "off", text: "Nothing sent yet. It goes by itself." });
     expect(status({ sentAt: now })).toEqual({ state: "ok", text: "Last sent at 16:05." });
     expect(status({ sentAt: now, sending: true }).text).toBe("Sending to Michi…");
   });

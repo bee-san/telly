@@ -9,11 +9,14 @@
 //! on the phone, then given another line on the PC with M) is the same note in
 //! Anki, and Michi knows a card by its note.
 //!
-//! The first time everything goes, then what's new or changed, while nothing
-//! plays and no card is being made. Michi may be out of reach for days (it can
-//! answer only on a private network), so what didn't go waits, and is tried
-//! again after longer and longer pauses. Something Michi refuses isn't tried
-//! again by itself: Settings says what to do.
+//! The first time everything goes, then what's new or changed: a little after
+//! you leave the player, and at most every 30 minutes while an episode is open
+//! in it, but never while a card is being made. The sitting that's still going
+//! on goes as far as it has got, and again once it's longer: Michi knows it by
+//! its number and start, and keeps the last of them. Michi may be out of reach
+//! for days (it can answer only on a private network), so what didn't go waits,
+//! and is tried again after longer and longer pauses. Something Michi refuses
+//! isn't tried again by itself: Settings says what to do.
 //!
 //! The address and what was sent are in a file of their own, `michi/michi.json`,
 //! not among the library's settings: they're this device's, and in no backup
@@ -35,6 +38,8 @@ use ureq::http;
 const FIRST_LOOK: Duration = Duration::from_secs(30);
 /// How often it's looked whether there's something to send, and whether now is the moment.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// How long what's new waits while an episode is open in the player, from when Michi last took something (ms).
+const WHILE_OPEN: i64 = 30 * 60_000;
 /// The longest pause between two tries, in minutes: they're 1, 2, 4, 8… minutes apart up to it.
 const LONGEST_PAUSE: i64 = 60;
 /// The most bytes of rows in one request: half of the 1 MB Michi takes.
@@ -396,14 +401,17 @@ fn parts(rows: &[Row], most: usize) -> Vec<&[Row]> {
     parts
 }
 
-/// Whether now is a moment to send: nothing is open in the player, and no card is being made.
-fn quiet(backend: &Backend) -> bool {
-    backend.now_playing().is_none() && !backend.cards.working()
+/// Whether now is a moment to send: no card is being made, and while an episode
+/// is open in the player it's 30 minutes since Michi last took something.
+fn its_time(backend: &Backend, sent_at: Option<i64>, now: i64) -> bool {
+    // Taken later than now means the clock was set back.
+    let lately = sent_at.is_some_and(|at| (0..WHILE_OPEN).contains(&(now - at)));
+    !(lately && backend.now_playing().is_some()) && !backend.cards.working()
 }
 
 /// Sends what Michi hasn't got, or everything when `asked`. Gives true once
-/// all of it went, false when it stopped on the way (something plays, or the settings changed).
-fn send(backend: &Backend, to: &str, asked: bool) -> Result<bool, Trouble> {
+/// all of it went, false when it stopped on the way (a card is being made, or the settings changed).
+fn send(backend: &Backend, to: &str, asked: bool, clock: &dyn Fn() -> i64) -> Result<bool, Trouble> {
     let mut rows = rows(&backend.log.path).map_err(|e| Trouble::later(format!("Telly couldn’t read what you watched: {e:#}.")))?;
     if !asked {
         let kept = lock(&backend.michi.kept);
@@ -418,7 +426,7 @@ fn send(backend: &Backend, to: &str, asked: bool) -> Result<bool, Trouble> {
             let kept = lock(&backend.michi.kept);
             kept.on && kept.address == to
         };
-        if !still || !(asked || quiet(backend)) {
+        if !still || (!asked && backend.cards.working()) {
             return Ok(false);
         }
         let list: Vec<&str> = part.iter().map(|row| row.json.as_str()).collect();
@@ -436,7 +444,7 @@ fn send(backend: &Backend, to: &str, asked: bool) -> Result<bool, Trouble> {
             if problem.is_none() {
                 kept.sent.extend(part.iter().map(|row| (row.id.clone(), row.stamp())));
             }
-            kept.sent_at = Some(now_ms());
+            kept.sent_at = Some(clock());
             kept.trouble = trouble;
         });
     }
@@ -444,11 +452,12 @@ fn send(backend: &Backend, to: &str, asked: bool) -> Result<bool, Trouble> {
 }
 
 /// One look: sends when there's something to send and now is the moment, or when Send now was pressed.
-fn look(backend: &Backend) {
+/// `clock` says what time it is (unix ms).
+fn look(backend: &Backend, clock: &dyn Fn() -> i64) {
     let michi = &backend.michi;
-    let (to, on, refused) = {
+    let (to, on, refused, sent_at) = {
         let kept = lock(&michi.kept);
-        (kept.address.clone(), kept.on, kept.trouble.as_ref().is_some_and(|t| t.refused))
+        (kept.address.clone(), kept.on, kept.trouble.as_ref().is_some_and(|t| t.refused), kept.sent_at)
     };
     // Counted before the log is read, so what's added meanwhile is seen at the next look.
     let changes = backend.log.changes();
@@ -456,15 +465,15 @@ fn look(backend: &Backend) {
         let mut now = lock(&michi.now);
         let asked = std::mem::take(&mut now.asked);
         // A next try further off than the longest pause means the clock was set back.
-        let wait = now.next_at - now_ms();
+        let wait = now.next_at - clock();
         let due = now.looked != Some(changes) && !(1..=LONGEST_PAUSE * 60_000).contains(&wait);
-        if !on || !(asked || (due && !refused && quiet(backend))) {
+        if !on || !(asked || (due && !refused && its_time(backend, sent_at, clock()))) {
             return;
         }
         now.sending = true;
         asked
     };
-    let sent = send(backend, &to, asked);
+    let sent = send(backend, &to, asked, clock);
     if let Err(trouble) = &sent {
         // Not of an address that has been changed meanwhile.
         michi.note(|kept| {
@@ -486,7 +495,7 @@ fn look(backend: &Backend) {
         Err(trouble) if trouble.refused => (now.failures, now.next_at) = (0, 0),
         Err(_) => {
             now.failures += 1;
-            now.next_at = now_ms() + pause(now.failures);
+            now.next_at = clock() + pause(now.failures);
         }
     }
 }
@@ -508,7 +517,7 @@ pub fn start(backend: Arc<Backend>) {
                 }
             }
             wait = LOOK_EVERY;
-            look(&backend);
+            look(&backend, &now_ms);
         }
     };
     std::thread::Builder::new().name("telly-michi".into()).spawn(looking).ok();
@@ -519,6 +528,10 @@ mod tests {
     use super::*;
     use crate::backend::Dirs;
     use crate::log::{Seen, Sitting};
+
+    fn look(backend: &Backend) {
+        super::look(backend, &now_ms);
+    }
 
     /// A stand-in for Michi: it keeps rows by their ids, as Michi does.
     #[derive(Default)]
@@ -729,21 +742,73 @@ mod tests {
     }
 
     #[test]
-    fn nothing_goes_while_an_episode_plays() {
+    fn while_an_episode_is_open_what_is_new_goes_every_30_minutes() {
         let (backend, dir) = library("playing");
         let (michi, address) = Michi::start();
         let episodes = vec![crate::db::NewEpisode { number: 1, path: "1.mkv".into(), size: 1, duration: 1400.0 }];
         let show = backend.db.add_show(&crate::db::NewShow { folder: "Show".into(), title: "Show".into(), episodes, ..Default::default() }).unwrap();
         let id = backend.db.episodes(show).unwrap()[0].id;
-        watch(&backend, 5, 1_700_000_000_000, 1300.0);
+        backend.db.set_phone_copy(id, Some("1.mp4")).unwrap();
+        backend.db.set_setting("recap.enabled", &json!(false)).unwrap();
+        let start = 1_700_000_000_000;
+        // The clock says this many minutes after the start.
+        let look_after = |minutes: i64| {
+            super::look(&backend, &|| start + minutes * 60_000);
+            michi.sent()
+        };
+        let sitting = watch(&backend, 5, start, 60.0);
+        let minute_more = |minutes: i64| backend.log.extend(sitting, start + minutes * 60_000, 60.0, &[], true).unwrap();
+        let play = || backend.call("tick", json!({ "id": id, "position": 10.0, "playing": true })).unwrap();
         set_up(&backend, &address);
-        backend.call("tick", json!({ "id": id, "position": 10.0, "playing": true })).unwrap();
-        look(&backend);
-        assert!(lock(&michi.asked).is_empty());
-        // Unless you ask for it.
+        assert_eq!(look_after(1), [1]);
+
+        // Open in the player: the sitting goes on, and goes again 30 minutes after the last time, in its own place.
+        play();
+        for minutes in 2..31 {
+            minute_more(minutes);
+            assert!(look_after(minutes).is_empty(), "sent after {minutes} minutes");
+        }
+        assert_eq!(look_after(31), [1]);
+        {
+            let rows = lock(&michi.rows);
+            assert_eq!((rows.len(), &rows[&format!("episode:{sitting}@{start}")]["seconds"]), (1, &json!(1800.0)));
+        }
+        minute_more(32);
+        assert!(look_after(60).is_empty());
+
+        // Never while a card is being made, on the PC or on the phone.
+        let working = |yes: bool| backend.cards.working.store(yes, std::sync::atomic::Ordering::Relaxed);
+        working(true);
+        assert!(look_after(61).is_empty());
+        working(false);
+        let begin = || backend.call("phoneCardPlan", json!({ "episodeId": id, "start": 1.0, "end": 2.0, "text": "台詞" })).unwrap();
+        let added = |note: i64| backend.call("phoneCardAdded", json!({ "episodeId": id, "noteId": note })).unwrap();
+        begin();
+        begin();
+        added(14);
+        assert!(look_after(62).is_empty());
+        added(15);
+        assert_eq!(look_after(62), [3]);
+
+        // A little after you leave the player it goes, however lately it last went.
+        minute_more(63);
+        assert!(look_after(63).is_empty());
+        backend.call("closePlayer", json!({ "id": id, "position": 20.0 })).unwrap();
+        assert_eq!(look_after(63), [1]);
+        // A clock set back doesn't hold it up.
+        play();
+        minute_more(64);
+        assert_eq!(look_after(-600), [1]);
+        // Without an answer it's tried again after its own pauses, not only 30 minutes later.
+        *lock(&michi.instead) = Some((502, "Bad gateway".into(), None));
+        minute_more(65);
+        assert_eq!((look_after(-570), look_after(-570), look_after(-569)), (vec![1], vec![], vec![1]));
+        *lock(&michi.instead) = None;
+        assert_eq!(look_after(-567), [1]);
+        // Send now doesn't wait.
         send_now(&backend).unwrap();
-        look(&backend);
-        assert_eq!(michi.sent(), [1]);
+        assert_eq!(look_after(-566), [3]);
+        assert_eq!(lock(&michi.rows).len(), 3);
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }

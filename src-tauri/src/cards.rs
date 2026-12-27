@@ -35,6 +35,9 @@ use std::time::{Duration, Instant};
 /// How far from the playhead a card's line can be.
 const WINDOW: f64 = 120.0;
 const MAX_TRIES: i64 = 20;
+/// How long a card on the phone counts as being made: its page says when one
+/// was added, but not when one came to nothing.
+const PHONE_CARD: Duration = Duration::from_secs(120);
 
 /// Something for a toast in the player.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -54,15 +57,35 @@ pub struct Queue {
     /// When each job may next be tried.
     not_before: Mutex<HashMap<i64, Instant>>,
     wake: Mutex<u64>,
-    /// Whether a card is being made right now.
-    working: AtomicBool,
+    /// Whether the worker is making a card right now.
+    pub(crate) working: AtomicBool,
+    /// When each card the phone is making was begun.
+    on_phone: Mutex<Vec<Instant>>,
     signal: std::sync::Condvar,
 }
 
 impl Queue {
     /// Whether a card is being made right now.
     pub fn working(&self) -> bool {
-        self.working.load(Ordering::Relaxed)
+        let on_phone = || self.on_phone.lock().is_ok_and(|begun| begun.iter().any(|at| at.elapsed() < PHONE_CARD));
+        self.working.load(Ordering::Relaxed) || on_phone()
+    }
+
+    /// A card is begun on the phone (phone.rs `card_plan`).
+    pub fn phone_begins(&self) {
+        if let Ok(mut begun) = self.on_phone.lock() {
+            begun.retain(|at| at.elapsed() < PHONE_CARD);
+            begun.push(Instant::now());
+        }
+    }
+
+    /// A card was added on the phone (phone.rs `card_added`): of several, the one begun first.
+    pub fn phone_added(&self) {
+        if let Ok(mut begun) = self.on_phone.lock() {
+            if !begun.is_empty() {
+                begun.remove(0);
+            }
+        }
     }
 
     pub fn poke(&self) {

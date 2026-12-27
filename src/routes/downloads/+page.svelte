@@ -325,7 +325,7 @@
       </select>
       <label class="check"><input type="checkbox" bind:checked={trusted} onchange={() => search()} /><span>Trusted uploaders only</span></label>
     </div>
-    <p class="hint">The more people share a release, the faster and steadier it downloads. Telly keeps going through dropouts, and picks up where it was when it opens again.</p>
+    <p class="hint">The more people share a release, the faster and steadier it downloads.</p>
 
     {#if searchError}<p class="err">{searchError}</p>{/if}
     {#if searched && !releases.length && !searching && !searchError}
@@ -338,7 +338,7 @@
         <div class="row-body">
           <span class="row-title">{s.missing.length ? plural(s.episodes, "episode") : `All ${plural(s.episodes, "episode")}`}{s.releases.length === s.episodes ? ", one torrent each" : ` in ${plural(s.releases.length, "torrent")}`}</span>
           <span class="row-meta">
-            {s.batch ? "" : "No one release on the search site has every episode, so Telly found one for each. "}Named like {s.releases[0].title} ·
+            Named like {s.releases[0].title} ·
             {bytes(s.bytes)} ·
             <span class:warn={s.seeders === 0}>{s.seeders === 0 ? "One of them no one is sharing" : `At least ${plural(s.seeders, "person", "people")} sharing each`}</span>
           </span>
@@ -352,7 +352,7 @@
       <div class="set looking" role="status">
         <div class="row-body">
           <span class="row-title"><span class="spin"></span> Looking for a release of each episode…</span>
-          <span class="row-meta">Telly is reading the search site’s pages in case no one release has them all, which takes a little while. Wait for it before picking one below: if it finds them, <b>Download all</b> appears here.</span>
+          <span class="row-meta">This takes a little while. Wait for it before picking one below: if Telly finds them, <b>Download all</b> appears here.</span>
           <span class="bar busy" aria-hidden="true"><i></i></span>
         </div>
       </div>

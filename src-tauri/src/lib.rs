@@ -186,7 +186,7 @@ async fn hachidori_start(app: AppHandle, backend: State<'_, Arc<Backend>>, state
                 &handle,
                 HostStatus {
                     state: "error".into(),
-                    detail: "Hachidori’s engine page never opened. Try Restart Hachidori, or restart Telly.".into(),
+                    detail: "Hachidori didn’t start. Try Restart Hachidori, or restart Telly.".into(),
                     host: String::new(),
                 },
             );

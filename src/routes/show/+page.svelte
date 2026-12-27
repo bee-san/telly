@@ -264,7 +264,7 @@
     toast({ key: "rescan", state: "working", title: "Looking for new episodes", text: show.folder });
     try {
       const r = await call<{ added: number }>("rescan", { id: show.id });
-      toast({ key: "rescan", state: "done", title: r.added ? `Added ${plural(r.added, "episode")}` : "No new episodes", text: r.added ? "They’ll be ready to play soon." : "Telly checks the folder every 10 minutes too." });
+      toast({ key: "rescan", state: "done", title: r.added ? `Added ${plural(r.added, "episode")}` : "No new episodes", text: r.added ? "They’ll be ready to play soon." : "Telly adds new ones by itself too." });
     } catch (e) {
       toast({ key: "rescan", state: "failed", title: "Couldn’t read the folder", text: errorText(e) });
     }
@@ -278,12 +278,12 @@
     if (on) toast({ key: "follow", state: "working", title: "Looking for new episodes on your search site", text: show.title });
     try {
       const r = await call<{ following: boolean; looked?: { like: string | null; started: number[] }; error?: string | null }>("follow", { show: show.id, on });
-      const hourly = "Telly looks every hour, and downloads each new episode into this show’s folder.";
+      const coming = "New episodes download into this show’s folder as they come out.";
       if (!r.following) toast({ key: "follow", state: "done", title: "Not following any more", text: "New episodes won’t download themselves." });
       else if (r.error) toast({ key: "follow", state: "failed", title: "Following, but your search site couldn’t be searched", text: `${r.error} Telly looks again in an hour.` });
       else if (!r.looked?.like) toast({ key: "follow", state: "info", title: "Nothing to follow yet", text: "None of this show’s rips is named for its release and episode, as [Group] Show - 05 is, so Telly can’t tell which release to follow." });
-      else if (r.looked.started.length) toast({ key: "follow", state: "done", title: `Downloading ${r.looked.started.length > 1 ? "episodes" : "Episode"} ${r.looked.started.join(", ")}`, text: `The same release as ${r.looked.like}. ${hourly}` });
-      else toast({ key: "follow", state: "done", title: "Following", text: `Nothing after ${r.looked.like} is out yet. ${hourly}` });
+      else if (r.looked.started.length) toast({ key: "follow", state: "done", title: `Downloading ${r.looked.started.length > 1 ? "episodes" : "Episode"} ${r.looked.started.join(", ")}`, text: `The same release as ${r.looked.like}. ${coming}` });
+      else toast({ key: "follow", state: "done", title: "Following", text: `Nothing after ${r.looked.like} is out yet. ${coming}` });
     } catch (e) {
       toast({ key: "follow", state: "failed", title: "That didn’t work", text: errorText(e) });
     }

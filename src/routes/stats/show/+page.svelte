@@ -268,7 +268,7 @@
       <section aria-labelledby="h-when">
         <h2 id="h-when">When you watched</h2>
         {#if !view.rows.length}
-          <p class="note">Nothing of this show is in Telly’s log of what was watched.</p>
+          <p class="note">Nothing of it watched in Telly yet.</p>
         {/if}
         {#each view.rows as r, i (i)}
           <div class="pass">

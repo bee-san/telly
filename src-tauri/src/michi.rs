@@ -289,7 +289,7 @@ fn ask(address: &str, path: &str, body: Option<String>, has: &str) -> Result<Val
             let elsewhere = leads_to.map_or(String::new(), |l| format!(" ({l})"));
             Err(Trouble::refused(format!("{host} leads to another address{elsewhere}. Telly sends nothing on to it. If that is Michi, enter its address here.")))
         }
-        401 => Err(Trouble::refused(format!("The Michi at {host} is an older version: it still asks for a key, and Telly no longer sends one. Update Michi."))),
+        401 => Err(Trouble::refused(format!("The Michi at {host} is an older version. Update Michi."))),
         404 | 405 => Err(Trouble::refused(format!("There’s no Michi at this address on {host}. Check the address, or update Michi."))),
         400..=499 => {
             let why = value["error"].as_str().map_or(format!("error {status}"), short);

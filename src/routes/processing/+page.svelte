@@ -52,7 +52,7 @@
   /** How a download is going, in a few words. */
   function progressText(t: Torrent): string {
     if (t.state === "done") return t.show ? "In the library" : "Not in the library yet";
-    if (t.state === "finding") return "Asking the people sharing it for its list of files";
+    if (t.state === "finding") return "Looking for people sharing it";
     if (t.state === "error") return t.error ? `Stopped: ${t.error}` : "Stopped by a problem";
     const pct = `${Math.floor(t.progress * 100)}% of ${bytes(t.size)}`;
     const files = t.files > 1 ? ` · ${t.filesDone} of ${t.files} files done` : "";

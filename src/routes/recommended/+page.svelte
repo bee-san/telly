@@ -428,7 +428,7 @@
       <div class="pk-from">
         {#if p.moreOf}
           <h4>More of {p.moreOf}</h4>
-          <p class="pk-more">A {p.format === "MOVIE" ? "movie" : "season"} of it you don’t have, placed by how much you liked {p.from[0]?.title ?? p.moreOf}.</p>
+          <p class="pk-more">A {p.format === "MOVIE" ? "movie" : "season"} of it you don’t have.</p>
         {:else if !p.from.length}
           {#if p.standing}<h4>{p.standing}</h4>{/if}
           {#if listedAs(p)}<p class="pk-more">{p.unreleased ? "Not out yet, so there’s nothing of it to download." : "In your library."}</p>{/if}

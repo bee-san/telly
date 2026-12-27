@@ -193,7 +193,7 @@
   {#if lib && lib.shows.length === 0}
     <div class="first">
       <h2>No shows yet</h2>
-      <p>Press <b>Add media…</b> and pick a folder of rips. Telly works out the show, finds Japanese subtitles, syncs them, and gets each episode ready to play. The files stay where they are.</p>
+      <p>Press <b>Add media…</b> and pick a folder of rips. Telly finds Japanese subtitles and gets each episode ready to play. The files stay where they are.</p>
     </div>
   {:else if lib}
     <div class="shelf-head">

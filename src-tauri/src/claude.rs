@@ -118,7 +118,7 @@ fn check() -> Status {
         return Status {
             available: false,
             version: String::new(),
-            detail: "Claude Code isn’t installed on this computer (no claude command was found).".into(),
+            detail: "Claude Code isn’t installed on this computer.".into(),
         };
     };
     let mut cmd = command(&exe);
@@ -165,7 +165,7 @@ fn model_arg(model: Option<&str>) -> Option<String> {
 /// Asks Claude, calling `on_text` with each piece of the answer as it's
 /// written, and returns the whole answer. `stop` ends it early.
 pub fn ask(question: &Ask, mut on_text: impl FnMut(&str), stop: &Arc<AtomicBool>) -> Result<String> {
-    let exe = find().ok_or_else(|| anyhow!("Claude Code isn’t installed on this computer (no claude command was found)."))?;
+    let exe = find().ok_or_else(|| anyhow!("Claude Code isn’t installed on this computer."))?;
     if question.warm {
         let wanted = (model_arg(question.model), question.effort.map(str::to_string));
         if let Some(session) = take_session(&wanted).or_else(|| session_back(&wanted)) {

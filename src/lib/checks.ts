@@ -121,10 +121,10 @@ export function checks(f: Facts): Check[] {
   // Your rips
   if (status) {
     const tools = status.tools;
-    if (!tools.ffmpeg) add("ffmpeg", "bad", "Telly can’t find ffmpeg, which it needs to play and convert rips. It looks on PATH and where GameSentenceMiner keeps it. Choose ffmpeg.exe (its folder needs ffprobe.exe too).");
+    if (!tools.ffmpeg) add("ffmpeg", "bad", "Telly can’t find ffmpeg, which it needs to play and convert rips. Choose ffmpeg.exe (its folder needs ffprobe.exe too).");
     else {
       add("ffmpeg", "ok", `Using ${tools.ffmpeg}`);
-      add("clip", tools.canClip ? "ok" : "warn", tools.canClip ? "ffmpeg can make animated AVIF and Opus." : "This ffmpeg can’t make AVIF and Opus for cards (it needs libsvtav1 and libopus).");
+      add("clip", tools.canClip ? "ok" : "warn", tools.canClip ? "ffmpeg can make them." : "This ffmpeg can’t make AVIF and Opus for cards (it needs libsvtav1 and libopus).");
     }
   }
 
@@ -142,7 +142,7 @@ export function checks(f: Facts): Check[] {
   // Anki
   if (status) {
     const open = status.anki;
-    add("anki", open ? "ok" : "warn", open ? `Anki is open (AnkiConnect at ${status.ankiUrl}).` : "Anki isn’t open, or AnkiConnect isn’t installed.");
+    add("anki", open ? "ok" : "warn", open ? "Anki is open." : "Anki isn’t open, or AnkiConnect isn’t installed.");
     const model = noteType(settings);
     if (!open) add("fields", "off", "Open Anki to check the note type and its fields.");
     else if (!f.anki) add("fields", "wait", "Asking Anki about the note type…");
@@ -161,7 +161,7 @@ export function checks(f: Facts): Check[] {
     const m = status.mining;
     if (m?.beacon) add("beacon", "ok", "Anki Beacon is telling Telly about new cards.");
     else if (m?.listening)
-      add("beacon", open ? "warn" : "off", `Listening for Anki Beacon at ${status.beaconAddress}. Add that address to Beacon’s config in Anki (Tools → Add-ons → Anki Beacon → Config). Until then, Telly asks AnkiConnect every 2 seconds during playback.`);
+      add("beacon", open ? "warn" : "off", `Anki Beacon isn’t connected. Cards still get their picture and audio, up to 2 seconds later. To connect it, add ${status.beaconAddress} to Beacon’s config in Anki (Tools → Add-ons → Anki Beacon → Config).`);
     else add("beacon", m?.listenError ? "bad" : "off", m?.listenError ?? "Not listening for Anki Beacon.");
   }
 

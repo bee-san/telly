@@ -522,7 +522,7 @@
         <section class="card ask">
           <div class="q">
             <h2>Telly can’t find ffmpeg, which it reads your rips with</h2>
-            <p>It looks on PATH and where GameSentenceMiner keeps it. Choose ffmpeg.exe (its folder needs ffprobe.exe too).</p>
+            <p>Choose ffmpeg.exe (its folder needs ffprobe.exe too).</p>
           </div>
           <div class="actions">
             <button type="button" class="btn" onclick={chooseFfmpeg}>Choose ffmpeg.exe…</button>
@@ -642,14 +642,14 @@
     {:else if shown === "rest"}
       <div class="intro">
         <h1>Telly found the rest itself</h1>
-        <p class="lede">It looked for ffmpeg, Anki, your dictionaries and Claude Code. It asks only when it can’t work something out{asked ? `, and here that’s ${asked === 1 ? "one thing" : `${asked} things`}` : ", and here there’s nothing to ask"}.</p>
+        <p class="lede">It looked for ffmpeg, Anki, your dictionaries and Claude Code, and has {asked ? (asked === 1 ? "one thing" : `${asked} things`) : "nothing"} to ask.</p>
       </div>
 
       {#if noFfmpeg}
         <section class="card ask">
           <div class="q">
             <h2>Where’s ffmpeg?</h2>
-            <p>Telly plays and converts your rips with it, and can’t find it on PATH or where GameSentenceMiner keeps it. Choose ffmpeg.exe (its folder needs ffprobe.exe too).</p>
+            <p>Telly plays and converts your rips with it, and can’t find it. Choose ffmpeg.exe (its folder needs ffprobe.exe too).</p>
           </div>
           <div class="actions">
             <button type="button" class="btn" onclick={chooseFfmpeg}>Choose ffmpeg.exe…</button>

@@ -1,6 +1,6 @@
 {
   "name": "telly",
-  "version": "0.18.4",
+  "version": "0.18.5",
   "description": "An anime player for learning Japanese",
   "type": "module",
   "private": true,

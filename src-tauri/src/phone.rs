@@ -1223,6 +1223,7 @@ pub fn card_plan(backend: &Backend, episode_id: i64, start: f64, end: f64, text:
     let base = format!("telly_{episode_id}_{}", (from * 1000.0) as i64);
     let (picture, audio) = (dir.join(format!("{base}.avif")), dir.join(format!("{base}.opus")));
     let video = Path::new(&episode.play_path);
+    backend.cards.phone_begins();
     let field = |key: &str, default: &str| match backend.db.setting_str(key).trim() {
         "" => default.to_string(),
         name => name.to_string(),
@@ -1251,6 +1252,7 @@ pub fn card_added(backend: &Backend, episode_id: i64, note_id: i64) -> Result<Va
     let episode = backend.db.episode(episode_id)?.ok_or_else(|| anyhow!("That episode isn’t on the phone any more"))?;
     let show = backend.db.show(episode.show_id)?.ok_or_else(|| anyhow!("That show isn’t on the phone any more"))?;
     backend.log.card(note_id, &show.title, show.anilist_id, episode.number, crate::util::now_ms())?;
+    backend.cards.phone_added();
     Ok(Value::Null)
 }
 

@@ -381,7 +381,7 @@ Michi is a study tracker on a server of your own. **Settings → Backup and your
 2. **Test connection** asks whether Michi is there and what it already has from Telly, and sends nothing you watched.
 3. Turn on **Send what you watch to Michi**.
 
-Everything in Telly's log goes the first time, then only what's new or changed: a little after you leave the player, never while an episode is open in it or a card is being made. **Send now** sends everything again, in case Michi is missing some: it counts nothing twice.
+Everything in Telly's log goes the first time, then only what's new or changed: a little after you leave the player, and at most every 30 minutes while an episode is open in it. The episode you're watching goes as far as you've got, and again once you've seen more: Michi counts it once. Nothing goes while a card is being made. **Send now** sends everything again, in case Michi is missing some: it counts nothing twice.
 
 - **What is sent:** for each sitting its number in the log, the show's title, the episode, when it began and ended, the seconds played, and how many lines and characters played; for each card its note's number in Anki, the show's title, the episode and when it was finished (on the phone, added). The text of the lines, your subtitles and your files' names aren't.
 - **When Michi can't be reached** (yours may answer only while Tailscale is connected), nothing is lost: Telly tries again after 1 minute, then 2, 4 and so on up to an hour, and when it opens again. When Michi refuses something, Settings says what to do, and Telly waits until you change it or press Send now.

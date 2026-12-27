@@ -86,7 +86,7 @@
       {@render problem("address")}
     </label>
     <label class="row switch" class:off={!ready}>
-      <span class="what"><b>Send what you watch to Michi</b><small>{ready ? "Everything so far goes first, then what’s new, while nothing plays." : "Enter the address first."}</small>{@render problem("on")}</span>
+      <span class="what"><b>Send what you watch to Michi</b><small>{ready ? "Everything so far goes first, then what’s new: after you leave the player, and every 30 minutes while an episode is open." : "Enter the address first."}</small>{@render problem("on")}</span>
       <input type="checkbox" checked={michi?.on ?? false} disabled={!ready} onchange={async (e) => { const box = e.currentTarget; if (!(await save("on", { on: box.checked }))) box.checked = michi?.on ?? false; }} />
     </label>
     <div class="row">

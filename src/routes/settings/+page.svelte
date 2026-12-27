@@ -1007,7 +1007,7 @@
             </label>
             {#if phone?.on}
               <div class="row">
-                <span class="what"><b>Pair a phone with this code</b><small>In Telly on your phone, Get from PC asks for it.{#if phone.addresses.length} If the phone doesn’t find this PC, type {phone.addresses.length === 1 ? "its address" : "one of its addresses"}: {phone.addresses.join(", ")}.{/if}</small></span>
+                <span class="what"><b>Pair a phone with this code</b><small>In Telly on your phone, Get from PC asks for it.{#if phone.addresses.length}{" "}If the phone doesn’t find this PC, type {phone.addresses.length === 1 ? "its address" : "one of its addresses"}: {phone.addresses.join(", ")}.{/if}</small></span>
                 <b class="mono code">{phone.code}</b>
               </div>
               {#if !phone.listening}

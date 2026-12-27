@@ -1291,8 +1291,8 @@ mod tests {
         // When Telly starts: the one made a week and more ago, and the one half made.
         clear_untaken(&backend);
         assert!(!old.exists() && !half.exists() && new.is_file());
-        // Forgetting the phones: every one.
-        forget_phones(&backend).unwrap();
+        // With no phone left paired: every one.
+        forget_phone(&backend, "phone").unwrap();
         assert!(!new.exists());
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);

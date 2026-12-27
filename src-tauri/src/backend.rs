@@ -1732,7 +1732,7 @@ impl Backend {
             "sendToMichi" => crate::michi::send_now(self),
             "phoneSharing" => Ok(crate::phone::sharing_state(self)),
             "setPhoneSharing" => crate::phone::set_sharing(self, arg(&args, "on")?),
-            "forgetPhones" => crate::phone::forget_phones(self),
+            "forgetPhone" => crate::phone::forget_phone(self, &arg::<String>(&args, "id")?),
             "phoneState" => Ok(crate::phone::state(self)),
             "phoneFind" => crate::phone::find(),
             "phonePair" => crate::phone::pair_with(self, &arg::<String>(&args, "address")?, &arg::<String>(&args, "code")?),

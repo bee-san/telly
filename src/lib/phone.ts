@@ -16,6 +16,8 @@ export interface Getting {
 
 export interface PhoneState {
   pc: { address: string; name: string } | null;
+  /** The PC no longer knows this phone: Forget was pressed there. */
+  forgotten: boolean;
   /** Room left on the phone, in bytes. */
   free: number;
   getting: Getting[];

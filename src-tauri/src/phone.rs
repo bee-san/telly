@@ -70,6 +70,8 @@ pub struct Phone {
     /// Phone: what its WebView said it plays, for the PC to go by.
     plays: Mutex<Plays>,
     get_wake: Condvar,
+    /// Phone: the PC said it doesn't know this phone any more.
+    forgotten: AtomicBool,
 }
 
 /// Wrong codes in a row, and until when no other is looked at.
@@ -238,7 +240,7 @@ fn phone_file(backend: &Backend, id: i64) -> Option<PathBuf> {
 pub fn sharing_state(backend: &Backend) -> Value {
     let on = backend.db.setting_bool(SHARE, false);
     let phones = backend.db.setting(PHONES).ok().flatten().unwrap_or(json!([]));
-    let names: Vec<Value> = phones.as_array().into_iter().flatten().map(|p| json!({ "name": p["name"], "at": p["at"] })).collect();
+    let names: Vec<Value> = phones.as_array().into_iter().flatten().map(|p| json!({ "id": known_by(p), "name": p["name"], "at": p["at"] })).collect();
     json!({
         "on": on,
         "listening": backend.phone.sharing.load(Ordering::SeqCst),
@@ -277,22 +279,49 @@ fn addresses() -> Vec<String> {
     Vec::new()
 }
 
+/// What the PC knows a paired phone by: its id, or its name where an older Telly said none.
+fn known_by(phone: &Value) -> Option<&str> {
+    phone["phone"].as_str().or(phone["name"].as_str())
+}
+
+/// Makes a new code to pair with, never the one before.
+fn change_code(backend: &Backend) -> Result<()> {
+    let old = backend.db.setting_str(CODE);
+    let new = loop {
+        let code = format!("{:06}", random() % 1_000_000);
+        if code != old {
+            break code;
+        }
+    };
+    backend.db.set_setting(CODE, &json!(new))
+}
+
 /// Turns lending to a phone on or off. Turning it on makes a new code.
 pub fn set_sharing(backend: &Backend, on: bool) -> Result<Value> {
     backend.db.set_setting(SHARE, &json!(on))?;
     if on {
-        backend.db.set_setting(CODE, &json!(format!("{:06}", random() % 1_000_000)))?;
+        change_code(backend)?;
     }
     Ok(sharing_state(backend))
 }
 
-/// Forgets every phone paired: they pair again with the code.
-pub fn forget_phones(backend: &Backend) -> Result<Value> {
-    backend.db.set_setting(PHONES, &json!([]))?;
-    // No phone comes for the copies made for one.
-    lock(&backend.phone.waiting).clear();
-    lock(&backend.phone.making).clear();
-    let _ = std::fs::remove_dir_all(phone_dir(backend));
+/// Forgets one phone and makes a new code, so neither it nor anyone who saw
+/// the old code can pair with that. The others stay paired, each by its own token.
+pub fn forget_phone(backend: &Backend, id: &str) -> Result<Value> {
+    // As pair() holds it: a phone pairing meanwhile is done before, or meets the new code.
+    let pairing = lock(&backend.phone.wrong);
+    change_code(backend)?;
+    let mut phones = backend.db.setting(PHONES)?.and_then(|p| p.as_array().cloned()).unwrap_or_default();
+    phones.retain(|p| known_by(p) != Some(id));
+    let none = phones.is_empty();
+    backend.db.set_setting(PHONES, &json!(phones))?;
+    drop(pairing);
+    if none {
+        // No phone comes for the copies made for one.
+        lock(&backend.phone.waiting).clear();
+        lock(&backend.phone.making).clear();
+        let _ = std::fs::remove_dir_all(phone_dir(backend));
+    }
     Ok(sharing_state(backend))
 }
 
@@ -473,7 +502,7 @@ fn pair(backend: &Backend, body: &Value) -> Result<Value> {
     let name = body["name"].as_str().unwrap_or("Your phone").to_string();
     // A phone pairing again takes its own place, not another phone's: by its id, or by its name where an older Telly says none.
     let phone = body["phone"].as_str().unwrap_or(&name).to_string();
-    phones.retain(|p| p["phone"].as_str().or(p["name"].as_str()) != Some(phone.as_str()));
+    phones.retain(|p| known_by(p) != Some(phone.as_str()));
     phones.push(json!({ "token": token, "name": name, "phone": phone, "at": crate::util::now_ms() }));
     backend.db.set_setting(PHONES, &json!(phones))?;
     *wrong = Wrong::default();
@@ -666,6 +695,13 @@ fn pc(backend: &Backend) -> Result<(String, String)> {
     Ok((pc["address"].as_str().unwrap_or_default().to_string(), pc["token"].as_str().unwrap_or_default().to_string()))
 }
 
+/// The PC answered that this phone isn't paired: it was forgotten there.
+fn forgotten(backend: &Backend) -> anyhow::Error {
+    backend.phone.forgotten.store(true, Ordering::SeqCst);
+    let pc = backend.db.setting(PC).ok().flatten().unwrap_or(Value::Null);
+    anyhow!("{} no longer knows this phone. Open Get from PC to pair again.", pc["name"].as_str().unwrap_or("Your PC"))
+}
+
 fn unreachable(address: &str, e: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("The PC isn’t reachable at {address} ({e}). Is Telly open on it, with Settings → Your phone on, and is the phone on the same Wi-Fi?")
 }
@@ -683,6 +719,9 @@ fn ask(backend: &Backend, path: &str, body: Option<&Value>) -> Result<Value> {
     .map_err(|e| unreachable(&address, e))?;
     let status = response.status().as_u16();
     let value: Value = response.body_mut().with_config().limit(256 * 1024 * 1024).read_json().unwrap_or(Value::Null);
+    if status == 401 {
+        return Err(forgotten(backend));
+    }
     if status != 200 {
         return Err(anyhow!("{}", value["error"].as_str().unwrap_or("The PC said no")));
     }
@@ -744,11 +783,13 @@ pub fn pair_with(backend: &Backend, address: &str, code: &str) -> Result<Value> 
         return Err(anyhow!("{}", value["error"].as_str().unwrap_or("The PC said no")));
     }
     backend.db.set_setting(PC, &json!({ "address": address, "token": value["token"], "name": value["name"] }))?;
+    backend.phone.forgotten.store(false, Ordering::SeqCst);
     Ok(state(backend))
 }
 
 pub fn unpair(backend: &Backend) -> Result<Value> {
     backend.db.set_setting(PC, &Value::Null)?;
+    backend.phone.forgotten.store(false, Ordering::SeqCst);
     Ok(state(backend))
 }
 
@@ -788,6 +829,7 @@ pub fn state(backend: &Backend) -> Value {
     let pc = backend.db.setting(PC).ok().flatten().filter(|p| !p.is_null());
     json!({
         "pc": pc.map(|p| json!({ "address": p["address"], "name": p["name"] })),
+        "forgotten": backend.phone.forgotten.load(Ordering::SeqCst),
         "free": free_space(&copies(backend)),
         "getting": *lock(&backend.phone.getting),
         "sentAt": backend.db.setting_i64(SENT, 0),
@@ -944,6 +986,9 @@ fn get_file(backend: &Backend, path: &str, to: &Path, progress: &dyn Fn(u64)) ->
         .call()
         .map_err(|e| unreachable(&address, e))?;
     let status = response.status().as_u16();
+    if status == 401 {
+        return Err(forgotten(backend));
+    }
     if status != 200 && status != 206 {
         let value: Value = response.body_mut().read_json().unwrap_or(Value::Null);
         return Err(anyhow!("{}", value["error"].as_str().unwrap_or("The PC didn’t send it")));
@@ -1445,6 +1490,79 @@ mod tests {
         assert!(!paired(&pc, Some(&old)) && paired(&pc, Some(&older)) && paired(&pc, Some(&pixel)));
         drop(pc);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forgetting_a_phone_makes_a_new_code_and_keeps_the_others() {
+        let (pc, dir) = library("forgetting");
+        set_sharing(&pc, true).unwrap();
+        let code = || pc.db.setting_str(CODE);
+        let try_pair = |code: &str, phone: &str| pair(&pc, &json!({ "code": code, "name": "Phone", "phone": phone }));
+        let token = |reply: Value| reply["token"].as_str().unwrap().to_string();
+        let first = code();
+        let (thor, pixel) = (token(try_pair(&first, "thor").unwrap()), token(try_pair(&first, "pixel").unwrap()));
+        std::fs::create_dir_all(phone_dir(&pc)).unwrap();
+        std::fs::write(phone_copy(&pc, 1), b"copy").unwrap();
+
+        let state = forget_phone(&pc, "thor").unwrap();
+        // The code shown is the new one, at once.
+        assert_ne!(code(), first);
+        assert_eq!(state["code"], json!(code()));
+        assert!(!paired(&pc, Some(&thor)) && paired(&pc, Some(&pixel)));
+        assert_eq!(state["phones"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(), ["pixel"]);
+        // The old code pairs nobody: not the phone forgotten, not anyone else who saw it.
+        assert!(try_pair(&first, "thor").is_err() && try_pair(&first, "stranger").is_err());
+        // The Pixel still comes for its copy.
+        assert!(phone_copy(&pc, 1).is_file());
+        let again = token(try_pair(&code(), "thor").unwrap());
+        assert!(paired(&pc, Some(&again)) && paired(&pc, Some(&pixel)));
+
+        // With the last one gone, nobody comes for the copies.
+        forget_phone(&pc, "thor").unwrap();
+        forget_phone(&pc, "pixel").unwrap();
+        assert!(!paired(&pc, Some(&again)) && !paired(&pc, Some(&pixel)) && !phone_dir(&pc).exists());
+
+        // One paired by an older Telly, which said no id, goes by its name.
+        let old = token(pair(&pc, &json!({ "code": code(), "name": "Telly on your phone" })).unwrap());
+        assert_eq!(sharing_state(&pc)["phones"][0]["id"], "Telly on your phone");
+        forget_phone(&pc, "Telly on your phone").unwrap();
+        assert!(!paired(&pc, Some(&old)));
+        drop(pc);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_phone_forgotten_knows_it_until_it_pairs_again() {
+        let (pc, pc_dir) = library("forgot-pc");
+        let (phone, dir) = library("forgot-phone");
+        set_sharing(&pc, true).unwrap();
+        let pc = Arc::new(pc);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap().to_string();
+        let answering = pc.clone();
+        std::thread::spawn(move || server.incoming_requests().for_each(|request| answer(&answering, request)));
+        pair_with(&phone, &address, &pc.db.setting_str(CODE)).unwrap();
+        assert!(ask(&phone, "hello", None).is_ok());
+        assert_eq!(state(&phone)["forgotten"], false);
+
+        let id = phone.db.setting_str(ME);
+        forget_phone(&pc, &id).unwrap();
+        assert!(ask(&phone, "hello", None).unwrap_err().to_string().contains("no longer knows this phone"));
+        // It still has the PC's address, to pair again there.
+        assert_eq!((&state(&phone)["forgotten"], &state(&phone)["pc"]["address"]), (&json!(true), &json!(address)));
+        pair_with(&phone, &address, &pc.db.setting_str(CODE)).unwrap();
+        assert!(ask(&phone, "hello", None).is_ok());
+        assert_eq!(state(&phone)["forgotten"], false);
+
+        // A copy stopped by it says the same.
+        forget_phone(&pc, &id).unwrap();
+        assert!(get_file(&phone, "video/1", &copies(&phone).join("1.mp4"), &|_| {}).is_err());
+        assert_eq!(state(&phone)["forgotten"], true);
+        unpair(&phone).unwrap();
+        assert_eq!((&state(&phone)["forgotten"], &state(&phone)["pc"]), (&json!(false), &Value::Null));
+        drop(phone);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(pc_dir);
     }
 
     #[test]

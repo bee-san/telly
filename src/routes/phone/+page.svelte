@@ -153,7 +153,7 @@
         {@const offered = newer}
         <button type="button" class="btn primary" disabled={!!updating} onclick={() => installNewer(offered)}>{updating || `Install Telly ${newer.version}`}</button>
       {:else}
-        <span class="muted">Its APK is still being built</span>
+        <span class="muted">Ready to install in a few minutes</span>
       {/if}
     </div>
   {/if}

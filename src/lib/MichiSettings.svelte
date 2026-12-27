@@ -77,7 +77,7 @@
   <h3>Michi</h3>
   <p class="lede">
     Michi is a study tracker on a server of your own. Telly can send it what you watch on this {onPhone ? "phone" : "PC"}: each sitting’s show and episode, when it began and ended, the time it played, and how many lines and characters played, and each card’s number in Anki, show, episode and time. The text of the lines isn’t sent.
-    {onPhone ? "Your PC sends what you watch there itself. Cards added on the phone with Telly 0.18.0 or earlier aren’t sent, as it kept no record of them." : "Telly on your phone sends what you watch there itself."}
+    {onPhone ? "Your PC sends what you watch there itself. Cards added on the phone with Telly 0.18.0 or earlier aren’t sent." : "Telly on your phone sends what you watch there itself."}
   </p>
   <div class="card">
     <label class="row tall">
@@ -86,7 +86,7 @@
       {@render problem("address")}
     </label>
     <label class="row switch" class:off={!ready}>
-      <span class="what"><b>Send what you watch to Michi</b><small>{ready ? "Everything so far goes first, then what’s new: after you leave the player, and every 30 minutes while an episode is open." : "Enter the address first."}</small>{@render problem("on")}</span>
+      <span class="what"><b>Send what you watch to Michi</b><small>{ready ? "Everything so far goes first, then what’s new as you watch." : "Enter the address first."}</small>{@render problem("on")}</span>
       <input type="checkbox" checked={michi?.on ?? false} disabled={!ready} onchange={async (e) => { const box = e.currentTarget; if (!(await save("on", { on: box.checked }))) box.checked = michi?.on ?? false; }} />
     </label>
     <div class="row">

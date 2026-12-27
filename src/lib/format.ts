@@ -101,9 +101,9 @@ export function subsHelp(state: string, detail: string, file: string, maker: str
   const what = [file, detail].filter(Boolean).join(" · ");
   switch (state) {
     case "synced":
-      return ownFile(detail) ? `Your subtitle file beside the rip, used as it is: Telly doesn’t move it. ${what}` : `Synced: the lines fit this video. ${what}`;
+      return ownFile(detail) ? `Your subtitle file beside the rip, used as it is. ${file}` : detail.startsWith("Made by") ? detail : `Synced: the lines fit this video. ${file}`;
     case "check":
-      return `Telly found subtitles but isn’t sure they’re in time with this video. Watch a little, and use Subtitles ▾ in the player if they’re off. ${what}`;
+      return `Telly found subtitles but isn’t sure they’re in time with this video. Watch a little, and use Subtitles ▾ in the player if they’re off. ${file}`;
     case "none":
       return `${detail || "No subtitles found for this episode."} Make subtitles with ${maker} can make some.`;
     default:

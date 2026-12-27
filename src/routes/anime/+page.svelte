@@ -124,7 +124,7 @@
     let added = 0;
     const failed = await eachPart(async (s) => void (added += (await call<{ added: number }>("rescan", { id: s.id })).added));
     const title = added ? `Added ${plural(added, "episode")}` : failed ? "Couldn’t read a folder" : "No new episodes";
-    const text = failed ? (added ? `Couldn’t read ${failed}` : failed) : added ? "They’ll be ready to play soon." : "Telly checks the folders every 10 minutes too.";
+    const text = failed ? (added ? `Couldn’t read ${failed}` : failed) : added ? "They’ll be ready to play soon." : "Telly adds new ones by itself too.";
     toast({ key: "rescan", state: failed && !added ? "failed" : "done", title, text });
     load();
   }

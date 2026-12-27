@@ -170,7 +170,7 @@ fn get(url: &str) -> Result<Coming> {
 /// It has to be the size and checksum GitHub lists for it, and start as this Telly's installers do. One that's there
 /// already isn't downloaded again, and an older one goes only once the newer one is whole.
 fn download(newer: &Newer, folder: &Path, name: &str, get: impl FnOnce(&str) -> Result<Coming>, progress: impl Fn(f64)) -> Result<PathBuf> {
-    let url = newer.installer.as_deref().ok_or_else(|| anyhow!("Telly {}’s installer isn’t built yet. Try again in a few minutes.", newer.version))?;
+    let url = newer.installer.as_deref().ok_or_else(|| anyhow!("Telly {}’s installer isn’t ready yet. Try again in a few minutes.", newer.version))?;
     if !url.starts_with("https://github.com/bee-san/telly/releases/download/") {
         return Err(anyhow!("That installer isn’t on Telly’s releases page"));
     }
@@ -615,7 +615,7 @@ mod tests {
         // An installer anywhere but the project's releases is never fetched.
         let elsewhere = Newer { installer: Some("https://example.com/Telly_9.9.9_x64-setup.exe".into()), ..listed(None) };
         assert!(download(&elsewhere, &dir.join("to"), "setup.exe", sends, |_| {}).unwrap_err().to_string().contains("isn’t on Telly’s releases page"));
-        assert!(download(&listed(None), &dir.join("to"), "setup.exe", sends, |_| {}).unwrap_err().to_string().contains("isn’t built yet"));
+        assert!(download(&listed(None), &dir.join("to"), "setup.exe", sends, |_| {}).unwrap_err().to_string().contains("isn’t ready yet"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

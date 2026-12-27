@@ -297,7 +297,7 @@
       {#if leftOut > 0}<p class="sheet-note">{plural(leftOut, "video")} in the folder {leftOut === 1 ? "isn’t" : "aren’t"} being added: extras, previews and whatever is unticked. Change… lists a part’s files.</p>{/if}
       {#if !result.ffprobe}<p class="err">Telly can’t find ffprobe, so it couldn’t measure the videos. Choose ffmpeg in Settings first.</p>{/if}
       {#if error}<p class="err">{error}</p>{/if}
-      <p class="sheet-note">Telly never moves or renames the files. Its copies, subtitles, and covers go in its own folder.</p>
+      <p class="sheet-note">Telly never moves or renames the files.</p>
       <div class="sheet-foot">
         <button type="button" class="btn quiet" onclick={() => { if (result) openFolder(result); phase = "match"; }}>Add whole folder as one show</button>
         <button type="button" class="btn quiet" onclick={onclose}>Cancel</button>
@@ -342,7 +342,7 @@
             <p>{chosen.english || chosen.romaji} · {meta(chosen)}</p>
           {:else}
             <h3>{part ? part.title : result.scan.guess || "Untitled"}</h3>
-            <p>Telly can still play it, but Jimaku finds subtitles by AniList’s entry.</p>
+            <p>Telly can still play it, but may not find subtitles for it.</p>
           {/if}
           <p class="folder mono">{part ? part.name : result.scan.folder}</p>
         </div>
@@ -391,7 +391,7 @@
           <button type="button" class="btn" onclick={closePart}>Done</button>
         </div>
       {:else}
-        <p class="sheet-note">Telly never moves or renames the files. Its copies, subtitles, and covers go in its own folder.</p>
+        <p class="sheet-note">Telly never moves or renames the files.</p>
         <div class="sheet-foot">
           {#if parts.length > 1}
             <button type="button" class="btn quiet" onclick={() => (phase = "parts")}>Show its {parts.length} parts</button>

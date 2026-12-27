@@ -460,7 +460,7 @@ async function main() {
   try {
     await startEngine();
   } catch (error) {
-    report("error", `Hachidori's engine did not start: ${errorText(error)}`);
+    report("error", `Hachidori did not start: ${errorText(error)}`);
     return;
   }
   await step(true);

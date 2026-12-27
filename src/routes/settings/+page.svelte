@@ -497,14 +497,14 @@
   });
 
   const relayText = $derived(
-    ({ Off: "Off", Running: "Relaying on 127.0.0.1:8771 while Anki is closed", Anki: "Anki is open, so Hachidori Relay does it", PortBusy: "Another program holds port 8771" } as Record<string, string>)[relay] ?? relay,
+    ({ Off: "Off", Running: "Running", Anki: "Anki is open, so Hachidori Relay does it", PortBusy: "Another program holds port 8771" } as Record<string, string>)[relay] ?? relay,
   );
 
   async function remakeNames() {
     try {
       names = await call<NamesStatus>("rebuildNames");
       // The title bar takes over from here, so this goes after a few seconds.
-      toast({ key: "names", state: "working", title: "Making the character dictionary again", text: "Every cast is fetched from AniList again. The title bar shows how it’s going." }, 6000);
+      toast({ key: "names", state: "working", title: "Making the character dictionary again", text: "The title bar shows how it’s going." }, 6000);
     } catch (e) {
       toast({ key: "names", state: "failed", title: "Couldn’t make the character dictionary again", text: errorText(e) });
     }
@@ -520,7 +520,7 @@
     const what = `${n.summary.characters} characters from ${n.summary.shows.join(", ")} (${bytes(n.summary.bytes)})`;
     if (n.imported) return `In Hachidori${n.importedTo && n.importedTo !== "telly" ? ` in ${n.importedTo}` : ""}: ${what}.`;
     if (n.error) return `Made, but Hachidori didn’t take it yet: ${n.error}. Telly tries again every 5 minutes.`;
-    return `Made: ${what}. Waiting for Hachidori to take it (it goes to the browser’s Hachidori once they’re linked).`;
+    return `Made: ${what}. Waiting for Hachidori to take it.`;
   });
 
   async function getKanaria() {
@@ -658,7 +658,7 @@
 {#snippet episodes()}
   {@render toggle("player.autoplay", true, "Play the next episode when one ends", `As soon as one ends, or after the end card’s 8-second countdown when it’s on. ${onPhone ? "Stop on the card" : "Esc"} stops the countdown.`)}
   {@render toggle("player.endCard", false, "End card", "What you watched in the episode (its minutes, lines, characters and cards), and the countdown to the next. Off, the next episode starts as soon as one ends.")}
-  {@render toggle("player.skipEndings", false, "Skip endings", "The countdown starts when the ending does, from the disc’s chapters, else where AniSkip’s users marked it. A scene after the credits plays first.")}
+  {@render toggle("player.skipEndings", false, "Skip endings", "The countdown starts when the ending does. A scene after the credits plays first.")}
 {/snippet}
 
 {#snippet nameColours()}
@@ -666,7 +666,7 @@
 {/snippet}
 
 {#snippet recap()}
-  {@render toggle("recap.enabled", true, "Show “Previously on” after time away from a show", "It’s written when the player closes, so it’s ready next time.")}
+  {@render toggle("recap.enabled", true, "Show “Previously on” after time away from a show", "")}
   <label class="row">
     <span class="what"><b>Time away</b></span>
     <select class="input ctl" value={String(settings["recap.afterHours"] ?? 8)} onchange={(e) => set("recap.afterHours", Number(e.currentTarget.value))} disabled={!bool("recap.enabled", true)}>
@@ -807,7 +807,7 @@
             <h3>Libraries</h3>
             <button type="button" class="btn quiet" onclick={() => (editing = { at: null })}><Icon name="plus" /><span>Add library…</span></button>
           </div>
-          <p class="lede">Telly adds the shows in a library’s folders, and looks there again every 10 minutes for new ones: an anime, or a season or film of one you have. A download goes there once you’ve said which show it is: Telly makes the folders and the release keeps its file names; nothing already there is moved. A show whose folder you delete from a library leaves Telly, and so do the shows in a library you remove.</p>
+          <p class="lede">Telly adds the shows in a library’s folders, and new ones as they turn up there. Downloads go there too, and nothing already there is moved. A show whose folder you delete from a library leaves Telly, and so do the shows in a library you remove.</p>
           {#if libraries.length}
             <div class="card">
               {#each libraries as l, i (i)}
@@ -834,7 +834,7 @@
 
         <section class="group" id="downloads">
           <h3>Downloads</h3>
-          <p class="lede">Downloading is off until you add a search site below: Telly has no site of its own. Then find a show with <b>Download…</b> in Recommended, the title bar’s search or Processing, or <b>Download episodes…</b> on a show’s page, and Telly downloads it itself, picking up where it was whenever the connection drops and when Telly opens again. Each episode joins the library as it finishes. Processing shows how they’re going. Download only what you have the right to.</p>
+          <p class="lede">Downloading is off until you add a search site below: Telly has no site of its own. Then find a show with <b>Download…</b> in Recommended, the title bar’s search or Processing, or <b>Download episodes…</b> on a show’s page. Each episode joins the library as it finishes. Processing shows how they’re going. Download only what you have the right to.</p>
           <div class="card">
             <div class="row tall">
               <span class="what"><b>Folder for new shows</b><small>A new show gets a folder of its own in here when no library takes it. More episodes of a show in the library go in its folder.</small></span>
@@ -856,9 +856,9 @@
               <input class="input ctl" type="number" min="0" step="100" placeholder="No limit" value={Number(settings["downloads.upLimit"]) || ""} onchange={(e) => set("downloads.upLimit", speed(e.currentTarget.value))} />
             </label>
             {@render toggle("downloads.share", true, "Keep sharing a download once it’s finished", "While Telly is open, others get it from you as you got it from them. Off, each download stops being shared the moment it finishes. One still downloading shares what it has, as torrents do: the upload limit slows that.")}
-            {@render toggle("downloads.upnp", true, "Ask the router to let others connect to Telly", "With UPnP, your router opens a port to Telly, so the people sharing a release can connect to Telly as well as Telly to them, which makes downloads faster. Off, Telly only connects out. Changing this stops the downloads for a moment.")}
+            {@render toggle("downloads.upnp", true, "Ask the router to let others connect to Telly", "Your router opens a port to Telly (UPnP), which makes downloads faster. Changing this stops the downloads for a moment.")}
             <label class="row">
-              <span class="what"><b>Download only through</b><small>For a VPN: choose its connection, and Telly downloads and shares only while it’s connected. Within a second of it dropping, Telly’s downloader stops altogether, and it starts again when the connection is back.</small></span>
+              <span class="what"><b>Download only through</b><small>For a VPN: choose its connection, and Telly downloads and shares only while it’s connected.</small></span>
               <select class="input ctl" value={str("downloads.adapter")} onchange={(e) => set("downloads.adapter", e.currentTarget.value)}>
                 <option value="">Any connection</option>
                 {#if str("downloads.adapter") && !connections.some((c) => c.name === str("downloads.adapter"))}<option value={str("downloads.adapter")}>{str("downloads.adapter")} (not connected)</option>{/if}
@@ -866,7 +866,7 @@
               </select>
             </label>
             <label class="row">
-              <span class="what"><b>Keep free on the drive</b><small>Telly doesn’t start a download there isn’t room for, counting what your other downloads on that drive still need.</small></span>
+              <span class="what"><b>Keep free on the drive</b><small>Telly doesn’t start a download there isn’t room for.</small></span>
               <select class="input ctl" value={String(settings["downloads.keepFree"] ?? 1)} onchange={(e) => set("downloads.keepFree", Number(e.currentTarget.value))}>
                 <option value="0">Nothing</option>
                 {#each [1, 5, 10, 20, 50] as gb}<option value={String(gb)}>{gb} GB</option>{/each}
@@ -880,7 +880,7 @@
           {#if restored && away.length}
             <p class="lede"><b>Your library is back.</b> The rips of {plural(away.length, "show")} aren’t where they were when the backup was made. Say where they are now here, or with Find its folder… on each show’s page.</p>
           {/if}
-          <p class="lede">If your rips moved to another folder or drive, or the drive’s letter changed, Telly can find them there and keep where you were, what you watched, your cards and subtitles. It matches each episode to a file in the new folder; the rips aren’t moved or changed.</p>
+          <p class="lede">If your rips moved to another folder or drive, or the drive’s letter changed, Telly can find them there and keep where you were, what you watched, your cards and subtitles. The rips aren’t moved or changed.</p>
           {#if away.length}
             <p class="muted">Not where they were: {away.map((a) => a.title).join(", ")}</p>
           {/if}
@@ -933,7 +933,7 @@
               <span class="what"><b>Copies folder</b></span>
               <span class="inline"><input class="input grow mono" value={status?.mediaDir ?? ""} readonly aria-label="Copies folder" /><button type="button" class="btn quiet" onclick={chooseCopiesFolder}>Choose folder…</button></span>
               {#if str("media.folder")}<span><button type="button" class="link-btn" onclick={() => moveCopies(null)}>Use Telly’s own folder</button></span>{/if}
-              <small class="muted">In a folder you choose, Telly keeps them in a folder of its own, Telly copies, apart from anything of yours there.</small>
+              <small class="muted">Telly makes a folder called Telly copies in the one you choose.</small>
             </div>
           </div>
         </section>
@@ -992,7 +992,7 @@
           <div class="card">
             {@render episodes()}
             <label class="row">
-              <span class="what"><b>Convert ahead</b><small>Episodes WebView2 can’t play are converted this far ahead of the one playing.</small></span>
+              <span class="what"><b>Convert ahead</b><small>Episodes that can’t play as they are get converted this far ahead of the one playing.</small></span>
               <select class="input ctl" value={String(settings["convert.ahead"] ?? 10)} onchange={(e) => set("convert.ahead", Number(e.currentTarget.value))}>
                 {#each [3, 5, 10, 20, 50] as n}<option value={String(n)}>{n} episodes</option>{/each}
               </select>
@@ -1005,7 +1005,7 @@
           <h3>Your phone</h3>
           <div class="card">
             <label class="row">
-              <span class="what"><b>Lend episodes to Telly on your phone</b><small>Your phone copies the episodes you pick over your Wi-Fi to watch anywhere, and gives back where you got to, what you watched and the recaps it wrote. Telly listens on port 8775 while this is on; Windows asks once whether to let it.</small></span>
+              <span class="what"><b>Lend episodes to Telly on your phone</b><small>Your phone copies the episodes you pick over your Wi-Fi to watch anywhere, and gives back where you got to, what you watched and the recaps it wrote. Windows asks once whether to let Telly use your network.</small></span>
               <input type="checkbox" checked={phone?.on ?? false} onchange={(e) => setPhone(e.currentTarget.checked)} />
             </label>
             {#if phone?.on}
@@ -1029,7 +1029,7 @@
         <section class="group" id="games">
           <h3>Games</h3>
           <div class="card">
-            {@render toggle("games.wait", true, "Wait while a game is running", "No episode starts converting, getting its subtitles or its seek bar’s pictures until the game closes, so the game has the processor and the drive. A game is a program in a Steam, Epic, GOG, Riot or Xbox games folder, or World of Warcraft.")}
+            {@render toggle("games.wait", true, "Wait while a game is running", "Telly gets no episodes ready until the game closes, so the game isn’t slowed down. Telly knows games from Steam, Epic, GOG, Riot and Xbox, and World of Warcraft.")}
             <label class="row tall">
               <span class="what"><b>More games</b><small>Program names, separated by commas, as Task Manager’s Details tab lists them.</small></span>
               <input class="input mono" value={str("games.names")} placeholder="ffxiv_dx11.exe, eldenring.exe" onchange={(e) => set("games.names", e.currentTarget.value.trim())} />
@@ -1045,10 +1045,10 @@
               <span class="what">
                 {#if status?.tools.ffmpeg}
                   <b class="mono path">{status.tools.ffmpeg}</b>
-                  <small>{status.tools.version} · converts with {status.tools.encoder}</small>
+                  <small>{status.tools.version}</small>
                 {:else}
                   <b>Telly can’t find ffmpeg</b>
-                  <small>It looks on PATH and where GameSentenceMiner keeps it. Choose ffmpeg.exe (its folder needs ffprobe.exe too).</small>
+                  <small>Choose ffmpeg.exe (its folder needs ffprobe.exe too).</small>
                 {/if}
               </span>
               <button type="button" class="btn quiet" onclick={chooseFfmpeg}>Choose ffmpeg.exe…</button>
@@ -1057,7 +1057,7 @@
             {#if status?.tools.ffmpeg}
               <div class="row">
                 {@render dot(status.tools.canClip ? "ok" : "bad")}
-                <span class="what"><small>{status.tools.canClip ? "It can make animated AVIF and Opus for cards." : "This ffmpeg can’t make AVIF and Opus for cards (it needs libsvtav1 and libopus)."}</small></span>
+                <span class="what"><small>{status.tools.canClip ? "It can make pictures and audio for cards." : "This ffmpeg can’t make AVIF and Opus for cards (it needs libsvtav1 and libopus)."}</small></span>
                 {#if str("tools.ffmpeg")}<button type="button" class="link-btn" onclick={async () => { await set("tools.ffmpeg", null); lookAgain(); }}>Forget my choice</button>{/if}
               </div>
             {/if}
@@ -1086,7 +1086,7 @@
                   <b>Anki Beacon is telling Telly about new cards</b>
                 {:else if status?.mining?.listening}
                   <b>Anki Beacon isn’t connected</b>
-                  <small>Until it is, Telly asks AnkiConnect every 2 seconds while you watch. To connect it, add this address to Beacon’s config in Anki (Tools → Add-ons → Anki Beacon → Config).</small>
+                  <small>Cards still get their picture and audio, up to 2 seconds later. To connect it, add this address to Beacon’s config in Anki (Tools → Add-ons → Anki Beacon → Config).</small>
                   <span class="inline beacon"><input class="input mono grow" value={status.beaconAddress} readonly aria-label="Anki Beacon’s address" onfocus={(e) => e.currentTarget.select()} /><button type="button" class="btn" onclick={copyBeacon}>Copy address</button></span>
                 {:else}
                   <b>{status?.mining?.listenError ?? "Not listening for Anki Beacon"}</b>
@@ -1122,8 +1122,8 @@
           <h3>What Telly fills in</h3>
           <div class="card">
             {@render cardField("anki.field.sentence", status?.fields.sentence ?? "Sentence", "The line", "The sentence, as the subtitles have it.")}
-            {@render cardField("anki.field.picture", status?.fields.picture ?? "Picture", "Its moving picture", "An animated AVIF of the line being said.")}
-            {@render cardField("anki.field.audio", status?.fields.audio ?? "SentenceAudio", "Its audio", "The line’s sound, as Opus.")}
+            {@render cardField("anki.field.picture", status?.fields.picture ?? "Picture", "Its moving picture", "The scene while the line is said.")}
+            {@render cardField("anki.field.audio", status?.fields.audio ?? "SentenceAudio", "Its audio", "The line being said.")}
             {@render cardField("anki.field.info", status?.fields.info ?? "MiscInfo", "Where it’s from", "The show, the episode and the time.")}
             <div class="row">
               <span class="what"><b id="clip-label">Extra around the line</b><small>How much the picture and audio run before and after it.</small></span>
@@ -1161,7 +1161,7 @@
                 </div>
               </div>
               <div class="row">
-                <span class="what"><b id="known-when">A card counts when it’s</b><small>Studied: reviewed at least once. Mature: its next review is 21 days or more away, as Anki counts it.</small></span>
+                <span class="what"><b id="known-when">A card counts when it’s</b><small>Studied: reviewed at least once. Mature: its next review is 21 days or more away.</small></span>
                 <div class="seg" role="group" aria-labelledby="known-when">
                   {#each [["studied", "Studied"], ["mature", "Mature"]] as [value, label] (value)}
                     <button type="button" aria-pressed={str("known.when", "studied") === value} onclick={() => setKnown("known.when", value)}>{label}</button>
@@ -1197,7 +1197,7 @@
 
         <section class="group" id="names">
           <h3>Character names</h3>
-          <p class="lede">Telly makes a dictionary of the characters in the shows being watched, from AniList, the way characterdictionary.tokyo does, and adds it to Hachidori as “Telly characters”. Hovering a name shows who it is, with their picture and how they’re being addressed. Their names are also coloured in the subtitles.</p>
+          <p class="lede">Telly makes a dictionary of the characters in the shows being watched, from AniList, and adds it to Hachidori as “Telly characters”. Hovering a name shows who it is, with their picture and how they’re being addressed. Their names are also coloured in the subtitles.</p>
           <p class="lede">{namesText}</p>
           <div class="card">
             {@render toggle("names.enabled", true, "Make the character dictionary", "The casts of the six most recently watched shows.", async () => { names = await call<NamesStatus>("namesStatus").catch(() => names); })}
@@ -1214,9 +1214,9 @@
             <h2>Explain and Previously on</h2>
             <p class="lede">
               {#if claude?.openrouter}
-                <b>Explain</b> (E) explains the line on screen, and <b>Previously on</b> (P) recaps the story so far, with its key moments to watch again. Claude Code isn’t on this computer, so both use gpt-oss on OpenRouter, with your OpenRouter key, and the subtitles they’re about are sent to it. Answers are saved, so asking again is instant.
+                <b>Explain</b> (E) explains the line on screen, and <b>Previously on</b> (P) recaps the story so far, with its key moments to watch again. Claude Code isn’t on this computer, so both use gpt-oss on OpenRouter, with your OpenRouter key, and the subtitles they’re about are sent to it.
               {:else if claude?.available}
-                <b>Explain</b> (E) explains the line on screen, and <b>Previously on</b> (P) recaps the story so far, with its key moments to watch again. Both use the Claude Code on this computer, with its own sign-in ({claude.version}). Answers are saved, so asking again is instant.
+                <b>Explain</b> (E) explains the line on screen, and <b>Previously on</b> (P) recaps the story so far, with its key moments to watch again. Both use the Claude Code on this computer, with its own sign-in ({claude.version}).
               {:else if claude}
                 <b>Explain</b> and <b>Previously on</b> use Claude Code, and Telly can’t find it: {claude.detail} Install Claude Code, sign in, and come back here, or add an OpenRouter API key in <a href="#api-keys" data-sveltekit-replacestate>Keys and accounts</a> and gpt-oss on OpenRouter answers instead.
               {:else}
@@ -1230,7 +1230,7 @@
           <h3>Answers</h3>
           <div class="card">
             <label class="row">
-              <span class="what"><b>Model</b><small>Telly keeps one Claude Code started while the player is open, so Explain answers in a second or two with Haiku. Bigger models think longer before answering.</small></span>
+              <span class="what"><b>Model</b><small>Explain answers in a second or two with Haiku. Bigger models think longer before answering.</small></span>
               <select class="input ctl" value={str("claude.model", "")} onchange={(e) => set("claude.model", e.currentTarget.value)} disabled={claude?.openrouter}>
                 <option value="">Haiku 5.5 (fastest, cheapest)</option>
                 <option value="claude-sonnet-5-5">Sonnet 5.5</option>
@@ -1314,7 +1314,7 @@
             {#if app.activity?.newer}
               {@const newer = app.activity.newer}
               <div class="row">
-                <span class="what"><b>Telly {newer.version} is out</b><small>{newer.installer ? `This is Telly ${status?.version ?? ""}. Telly downloads its installer${newer.size ? ` (${bytes(newer.size)})` : ""} from GitHub, closes, and opens again as Telly ${newer.version}. Your library stays as it is.` : "Its installer is still being built. It’ll be here in a few minutes."}</small></span>
+                <span class="what"><b>Telly {newer.version} is out</b><small>{newer.installer ? `This is Telly ${status?.version ?? ""}. Telly downloads its installer${newer.size ? ` (${bytes(newer.size)})` : ""} from GitHub, closes, and opens again as Telly ${newer.version}. Your library stays as it is.` : "It’ll be ready to install in a few minutes."}</small></span>
                 <span class="inline">
                   <button type="button" class="btn quiet" onclick={() => openLink(newer.page)}>What’s new</button>
                   <button type="button" class="btn" disabled={!newer.installer || installing} onclick={() => installNewer(newer)}>{installing ? "Installing…" : `Install Telly ${newer.version}`}</button>
@@ -1323,13 +1323,13 @@
             {:else}
               <div class="row"><span class="what"><b>This is Telly {status?.version ?? ""}</b></span></div>
             {/if}
-            {@render toggle("updates.check", true, "Say when a newer Telly is out", "Telly asks GitHub once a day what the latest release is, and once an hour while one waits here. Nothing about you or your library is sent, and nothing is downloaded or installed until you press Install.")}
+            {@render toggle("updates.check", true, "Say when a newer Telly is out", "Telly asks GitHub what the latest release is. Nothing about you or your library is sent, and nothing is downloaded or installed until you press Install.")}
           </div>
         </section>
 
         <section class="group" id="backup">
           <h3>Backup</h3>
-          <p class="lede">A backup is one file with what Telly can’t make again: your shows, where you are in each and what you watched, your settings, the subtitles and your nudges to their timing, Tidepool’s log, the words you know and your AniList list. Restore it on a new computer or after reinstalling. Telly’s copies of episodes, covers and the seek bar’s pictures aren’t in it, as Telly makes them again.</p>
+          <p class="lede">A backup is one file with your shows, where you are in each and what you watched, your settings, the subtitles and your nudges to their timing, Tidepool’s log, the words you know and your AniList list. Restore it on a new computer or after reinstalling. Telly’s copies of episodes aren’t in it: Telly makes them again.</p>
           <p class="lede">It holds your Jimaku and OpenRouter keys and your AniList token, so keep it where only you can open it.</p>
           <div class="card">
             {#if restoring}
@@ -1359,7 +1359,7 @@
           <h3>Tidepool</h3>
           <div class="card">
             <div class="row tall">
-              <span class="what"><b>Watching is logged for Tidepool’s Japanese log</b><small>Each sitting, and the lines and characters that played, never the text itself.</small></span>
+              <span class="what"><b>Watching is logged for Tidepool’s Japanese log</b><small>Each sitting and every line that played, with its text, in a file on this computer.</small></span>
               <span class="muted mono path">{status?.logPath}</span>
             </div>
           </div>

@@ -2346,7 +2346,7 @@
           <button type="submit" disabled={!question.trim() || thread.some((item) => !item.done)}>Ask</button>
         </form>
       {/if}
-      <div class="ex-foot">{answerer?.openrouter ? "Answered by gpt-oss, through OpenRouter" : explaining.openrouter ? "Answered by gpt-oss, through OpenRouter, as Claude Code couldn’t" : "Answered by Claude, through Claude Code"}{explaining.done && !explaining.error ? " · saved for next time" : ""}</div>
+      <div class="ex-foot">{answerer?.openrouter ? "Answered by gpt-oss, through OpenRouter" : explaining.openrouter ? "Answered by gpt-oss, through OpenRouter, as Claude Code couldn’t" : "Answered by Claude, through Claude Code"}</div>
     </aside>
   {/if}
 

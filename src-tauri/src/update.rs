@@ -332,6 +332,15 @@ fn kept(current: &str, folder: &Path) -> Option<Newer> {
     (later && check(&folder.join(apk_name(&newer.version)), &newer, MAGIC).is_ok()).then_some(newer)
 }
 
+/// What's in `folder` as Telly opens: the release whose APK is there to install. An APK that has been installed, or is damaged, goes.
+fn opened(current: &str, folder: &Path) -> Option<Newer> {
+    let found = kept(current, folder);
+    if found.is_none() {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    found
+}
+
 /// How long to leave GitHub alone, by the newer Telly that's known and whether it `answered` last time.
 fn wait(newer: Option<&Newer>, answered: bool) -> Duration {
     match newer {
@@ -355,7 +364,7 @@ pub fn start(backend: Arc<Backend>) {
         let wanted = || backend.db.setting_bool("updates.check", true);
         // An APK the phone has already can be installed without the internet.
         if cfg!(target_os = "android") && wanted() {
-            backend.set_newer(kept(VERSION, &folder));
+            backend.set_newer(opened(VERSION, &folder));
         }
         let (mut asked, mut answered) = (None, true);
         loop {
@@ -582,11 +591,13 @@ mod tests {
         assert_eq!(files(&folder), ["Telly_900.3.3.apk", KEPT]);
         // One GitHub has taken back since isn't installed in place of an earlier one.
         assert!(got(&older, offline).is_err());
-        // Installed, or damaged: it isn't offered.
-        assert_eq!(kept("900.3.3", &folder), None);
+        // Damaged, or installed: it isn't offered, and goes as Telly opens.
+        assert_eq!(opened("0.18.2", &folder), Some(newer.clone()));
         std::fs::write(folder.join("Telly_900.3.3.apk"), bytes("900.3.4")).unwrap();
         assert_eq!(kept("0.18.2", &folder), None);
-        let _ = std::fs::remove_dir_all(folder);
+        std::fs::write(folder.join("Telly_900.3.3.apk"), bytes("900.3.3")).unwrap();
+        assert_eq!(opened("900.3.3", &folder), None);
+        assert!(!folder.exists());
     }
 
     #[test]

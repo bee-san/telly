@@ -34,7 +34,7 @@ Without that file it comes out unsigned (`app-universal-release-unsigned.apk`), 
 
 ## Releases and updates
 
-Publishing a release builds the APK on GitHub Actions (`.github/workflows/release.yml`) and attaches it as `Telly_<version>_android.apk`, signed with the key in the repository secrets `ANDROID_KEYSTORE` (the `.jks` file, base64), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. That has to be the key every Telly on a phone was signed with: Android installs an update only over an app signed with the same key. The phone finds the APK on the latest release (`update.rs`) and hands it to Android's installer (`installApk` in `TellyPlugin.kt`).
+Publishing a release builds the APK on GitHub Actions (`.github/workflows/release.yml`) and attaches it as `Telly_<version>_android.apk`, signed with the key in the repository secrets `ANDROID_KEYSTORE` (the `.jks` file, base64), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. That has to be the key every Telly on a phone was signed with: Android installs an update only over an app signed with the same key. The phone finds the APK on the newest release that has one (`update.rs`) and hands it to Android's installer (`installApk` in `TellyPlugin.kt`).
 
 ## Clips on cards: FFmpegKit
 

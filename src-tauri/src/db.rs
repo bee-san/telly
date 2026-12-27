@@ -1598,6 +1598,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Everything `conn` holds, by table: each row's columns by name.
+    fn everything(conn: &Connection) -> std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>> {
+        let names = |sql: &str| -> Vec<String> { conn.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(|n| n.unwrap()).collect() };
+        names("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+            .into_iter()
+            .map(|table| {
+                let columns = names(&format!("SELECT name FROM pragma_table_info('{table}')"));
+                let mut rows = conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).unwrap();
+                let rows = rows.query_map([], |r| columns.iter().enumerate().map(|(i, c)| Ok((c.clone(), format!("{:?}", r.get_ref(i)?)))).collect()).unwrap();
+                let rows = rows.map(|r| r.unwrap()).collect();
+                (table, rows)
+            })
+            .collect()
+    }
+
+    /// An update may skip any number of Tellys, so a library of every version there has been is opened by this one.
+    #[test]
+    fn a_library_of_any_version_is_brought_up_to_date_with_all_that_is_in_it() {
+        let dir = std::env::temp_dir().join(format!("telly-db-skipping-{}", std::process::id()));
+        for version in 1..MIGRATIONS.len() {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("telly.sqlite");
+            let old = open_migrated(&path, &MIGRATIONS[..version]).unwrap();
+            old.execute_batch(
+                r#"INSERT INTO shows (id, folder, title, format, anilist_id, added_at, last_watched_at) VALUES (1, 'A', 'Show', 'TV', 11, 1, 5), (2, 'B', 'Film', 'MOVIE', 12, 2, NULL);
+                 INSERT INTO episodes (id, show_id, number, path, position, watched_at, subs_file, subs_nudge_ms) VALUES (1, 1, 1, 'a1.mkv', 0, 100, 'a1.srt', 250), (2, 1, 2, 'a2.mkv', 321.5, NULL, '', 0), (3, 2, 1, 'b.mkv', 9, NULL, '', 0);
+                 INSERT INTO settings (key, value) VALUES ('jimaku.key', '"mine"'), ('phone.autoGet', 'false');
+                 INSERT INTO mine_jobs (id, note_id, episode_id, start, end, sentence, created_at, updated_at) VALUES (1, 77, 1, 1.5, 2.5, '台詞', 3, 4);"#,
+            )
+            .unwrap();
+            if version >= 2 {
+                old.execute_batch("INSERT INTO answers (episode_id, kind, about, text, created_at) VALUES (1, 'recap', 'x', 'What happened', 6);").unwrap();
+            }
+            if version >= 9 {
+                old.execute_batch("INSERT INTO rewatches (episode_id, at) VALUES (1, 200), (1, 300);").unwrap();
+            }
+            let before = everything(&old);
+            drop(old);
+
+            drop(Db::open(&path).unwrap());
+            let now = Connection::open(&path).unwrap();
+            let after = everything(&now);
+            for (table, rows) in before.iter().filter(|(_, rows)| !rows.is_empty()) {
+                let kept = &after[table];
+                assert_eq!(kept.len(), rows.len(), "{table} from version {version}");
+                for (old, new) in rows.iter().zip(kept) {
+                    assert!(old.iter().all(|(column, value)| new.get(column) == Some(value)), "{table} from version {version}: {old:?} became {new:?}");
+                }
+            }
+            // And it's laid out as a new library is.
+            let layout = |conn: &Connection| -> Vec<(String, String)> {
+                let mut found = conn.prepare("SELECT type || ' ' || name, IFNULL(sql, '') FROM sqlite_master ORDER BY 1").unwrap();
+                found.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+            };
+            let fresh = dir.join("fresh.sqlite");
+            drop(Db::open(&fresh).unwrap());
+            assert_eq!(layout(&now), layout(&Connection::open(&fresh).unwrap()), "from version {version}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn recovers_a_films_finish_and_real_rewatch_from_an_older_database() {
         let dir = std::env::temp_dir().join(format!("telly-old-film-{}", std::process::id()));

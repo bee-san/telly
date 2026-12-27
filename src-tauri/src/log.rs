@@ -277,6 +277,35 @@ impl Log {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_log_from_before_lines_were_kept_whole_keeps_what_it_has() {
+        let dir = std::env::temp_dir().join(format!("telly-log-skipping-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("telly-log.sqlite");
+        let old = crate::db::open_migrated(&path, &MIGRATIONS[..1]).unwrap();
+        old.execute_batch(
+            "INSERT INTO episodes_played (id, show_id, show_title, show_title_native, anilist_id, episode, started_at, ended_at, seconds, lines, chars) VALUES (1, 2, 'Show', '番組', 3, 4, 100, 200, 90.5, 6, 70);
+             INSERT INTO lines_played (session_id, played_at, chars) VALUES (1, 150, 12), (1, 160, 58);
+             INSERT INTO cards_mined (note_id, show_title, anilist_id, episode, mined_at) VALUES (9, 'Show', 3, 4, 170);",
+        )
+        .unwrap();
+        drop(old);
+        let log = Log::open(&path).unwrap();
+        let kept: String = log
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT show_title || seconds || lines || chars FROM episodes_played) || ' ' || (SELECT group_concat(played_at || ':' || chars) FROM lines_played) || ' ' || (SELECT note_id FROM cards_mined)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, "Show90.5670 150:12,160:58 9");
+        drop(log);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// cargo test --profile measure --lib log::tests::lines_seen_cost -- --ignored --nocapture
     #[test]
     #[ignore]

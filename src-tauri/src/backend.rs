@@ -1512,6 +1512,7 @@ impl Backend {
             "status" => Ok(self.status()),
             "installUpdate" => crate::update::install(self.clone()),
             "newer" => to_value(self.newer()),
+            "askNewer" => to_value(crate::update::ask_again(self)),
             "findTools" => {
                 self.refind_tools();
                 Ok(self.status())

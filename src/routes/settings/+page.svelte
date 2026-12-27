@@ -32,6 +32,7 @@
     type DownloadLibrary,
     type LibraryView,
     type MissingRips,
+    type Newer,
     type ShowMove,
     type Status,
   } from "$lib/api";
@@ -39,6 +40,7 @@
   import { bytes, plural } from "$lib/format";
   import { app } from "$lib/state.svelte";
   import { toast } from "$lib/toast-store.svelte";
+  import { insteadText, newestNow } from "$lib/update";
   import { SUB_LIFTS, SUB_SIZE, SUB_SIZES, liftText } from "$lib/player/sub-look";
   import { onPhone } from "$lib/phone";
 
@@ -599,12 +601,13 @@
 
   let installing = $state(false);
 
-  /** Downloads the newer Telly's installer and runs it: Telly closes when it starts. */
-  async function installNewer() {
+  /** Downloads the newest Telly's installer and runs it: Telly closes when it starts. */
+  async function installNewer(offered: Newer) {
     installing = true;
     try {
+      const { newer, instead } = await newestNow(offered);
       await call("installUpdate");
-      toast({ key: "update", state: "working", title: "Downloading the newer Telly", text: "The title bar shows how it’s going. Telly closes and opens again when it’s ready." }, 8000);
+      toast({ key: "update", state: "working", title: `Downloading Telly ${newer.version}`, text: `${instead ? `${insteadText(newer, offered)} ` : ""}The title bar shows how it’s going. Telly closes and opens again when it’s ready.` }, 8000);
       // What goes wrong is said in a note from the backend: the button comes back for another go.
       setTimeout(() => (installing = false), 60_000);
     } catch (e) {
@@ -1314,13 +1317,13 @@
                 <span class="what"><b>Telly {newer.version} is out</b><small>{newer.installer ? `This is Telly ${status?.version ?? ""}. Telly downloads its installer${newer.size ? ` (${bytes(newer.size)})` : ""} from GitHub, closes, and opens again as Telly ${newer.version}. Your library stays as it is.` : "Its installer is still being built. It’ll be here in a few minutes."}</small></span>
                 <span class="inline">
                   <button type="button" class="btn quiet" onclick={() => openLink(newer.page)}>What’s new</button>
-                  <button type="button" class="btn" disabled={!newer.installer || installing} onclick={installNewer}>{installing ? "Installing…" : `Install Telly ${newer.version}`}</button>
+                  <button type="button" class="btn" disabled={!newer.installer || installing} onclick={() => installNewer(newer)}>{installing ? "Installing…" : `Install Telly ${newer.version}`}</button>
                 </span>
               </div>
             {:else}
               <div class="row"><span class="what"><b>This is Telly {status?.version ?? ""}</b></span></div>
             {/if}
-            {@render toggle("updates.check", true, "Say when a newer Telly is out", "Telly asks GitHub once a day what the latest release is. Nothing about you or your library is sent, and nothing is downloaded or installed until you press Install.")}
+            {@render toggle("updates.check", true, "Say when a newer Telly is out", "Telly asks GitHub once a day what the latest release is, and once an hour while one waits here. Nothing about you or your library is sent, and nothing is downloaded or installed until you press Install.")}
           </div>
         </section>
 

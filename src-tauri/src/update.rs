@@ -10,7 +10,7 @@
 //!
 //!   GET https://api.github.com/repos/bee-san/telly/releases?per_page=10
 //!
-//! The list and not releases/latest: a release is out for half an hour before
+//! The list and not releases/latest: a release is out for about 20 minutes before
 //! its installers are built, and until then the one before it is offered.
 //!
 //! The Windows installer isn't signed, so what says it's Telly's is where it

@@ -1643,7 +1643,8 @@ mod tests {
             let after = everything(&now);
             for (table, rows) in before.iter().filter(|(_, rows)| !rows.is_empty()) {
                 let kept = &after[table];
-                assert_eq!(kept.len(), rows.len(), "{table} from version {version}");
+                // The one row that's new says the shows finished were worked out from the episodes (backfill_show_completions).
+                assert_eq!(kept.len(), rows.len() + usize::from(table == "settings"), "{table} from version {version}");
                 for (old, new) in rows.iter().zip(kept) {
                     assert!(old.iter().all(|(column, value)| new.get(column) == Some(value)), "{table} from version {version}: {old:?} became {new:?}");
                 }

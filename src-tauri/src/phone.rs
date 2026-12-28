@@ -1251,7 +1251,8 @@ pub fn card_plan(backend: &Backend, episode_id: i64, start: f64, end: f64, text:
 pub fn card_added(backend: &Backend, episode_id: i64, note_id: i64) -> Result<Value> {
     let episode = backend.db.episode(episode_id)?.ok_or_else(|| anyhow!("That episode isn’t on the phone any more"))?;
     let show = backend.db.show(episode.show_id)?.ok_or_else(|| anyhow!("That show isn’t on the phone any more"))?;
-    backend.log.card(note_id, &show.title, show.anilist_id, episode.number, crate::util::now_ms())?;
+    let now = crate::util::now_ms();
+    backend.log.card(note_id, &show.title, show.anilist_id, episode.number, now, Some(now))?;
     backend.cards.phone_added();
     Ok(Value::Null)
 }

@@ -1106,6 +1106,9 @@ fn sentence_markers(word: &Word) -> Result<HashMap<String, String>> {
     Ok(values)
 }
 
+/// The tag of every premined card.
+pub const TAG: &str = "telly::premine";
+
 /// Makes one card in Anki; returns its note.
 fn make_card(backend: &Backend, url: &str, format: &CardFormat, deck: &str, word: &Word) -> Result<i64> {
     let answer = api(
@@ -1137,7 +1140,7 @@ fn make_card(backend: &Backend, url: &str, format: &CardFormat, deck: &str, word
             "deckName": deck,
             "modelName": format.model,
             "fields": fields,
-            "tags": ["telly::premine"],
+            "tags": [TAG],
             // A word whose only cards are new gets another, with this show's line.
             "options": { "allowDuplicate": true },
         }}),

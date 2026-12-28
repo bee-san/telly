@@ -35,6 +35,9 @@ use std::time::{Duration, Instant};
 /// How far from the playhead a card's line can be.
 const WINDOW: f64 = 120.0;
 const MAX_TRIES: i64 = 20;
+/// A note made longer than this before it was given a line (M takes the newest
+/// of the day) wasn't mined from it: it was there already (ms).
+const JUST_MADE: i64 = 60 * 60_000;
 /// How long a card on the phone counts as being made: its page says when one
 /// was added, but not when one came to nothing.
 const PHONE_CARD: Duration = Duration::from_secs(120);
@@ -401,6 +404,20 @@ pub fn worker(backend: &Backend) {
     }
 }
 
+/// When a card was mined, if that was while watching: when it was queued, as
+/// Anki may be closed for days before it's finished. None for a premined one,
+/// and for a note that was there already (its ID is the millisecond it was made).
+fn mined_watching(note: &anki::Note, job: &MineJob) -> Option<i64> {
+    // Anki writes a tag as it has it already, so perhaps as Telly::premine.
+    let premined = note.tags.iter().any(|t| t.eq_ignore_ascii_case(crate::premine::TAG));
+    (!premined && job.created_at - note.id <= JUST_MADE).then_some(job.created_at)
+}
+
+/// Notes a finished card in the log.
+pub(crate) fn note_finished(backend: &Backend, note: &anki::Note, job: &MineJob, show: &crate::db::Show, episode: i64, now: i64) -> Result<()> {
+    backend.log.card(note.id, &show.title, show.anilist_id, episode, now, mined_watching(note, job))
+}
+
 fn finish(backend: &Backend, job: &MineJob) -> Result<()> {
     let episode = backend.db.episode(job.episode_id)?.ok_or_else(|| anyhow!("The episode is no longer in Telly"))?;
     let show = backend.db.show(episode.show_id)?.ok_or_else(|| anyhow!("The show is no longer in Telly"))?;
@@ -451,7 +468,7 @@ fn finish(backend: &Backend, job: &MineJob) -> Result<()> {
         }
     }
     anki::add_tags(&url, &[job.note_id], &format!("telly telly::{}", slug(&show.title)))?;
-    let _ = backend.log.card(job.note_id, &show.title, show.anilist_id, episode.number, now_ms());
+    let _ = note_finished(backend, &note, job, &show, episode.number, now_ms());
     Ok(())
 }
 

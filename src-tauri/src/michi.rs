@@ -3,9 +3,12 @@
 //!
 //! It's read from telly-log.sqlite (log.rs): each sitting's show, episode,
 //! times, lines and characters, and each card's show, episode and time. The
-//! text of the lines isn't read. This computer's Telly and your phone's each
-//! keep a log of what was played and which cards were made there alone, and
-//! each sends its own, so nothing is counted twice. A card in both logs (added
+//! text of the lines isn't read. Only cards mined while watching go, not
+//! premined ones or old notes that got a picture and audio.
+//!
+//! This computer's Telly and your phone's each keep a log of what was played
+//! and which cards were made there alone, and each sends its own, so nothing
+//! is counted twice. A card in both logs (added
 //! on the phone, then given another line on the PC with M) is the same note in
 //! Anki, and Michi knows a card by its note.
 //!
@@ -349,7 +352,7 @@ impl Row {
 /// episodes they're from. Read over a connection of its own, so the player's
 /// ticks don't wait for it. What `Log::tidy` deletes later isn't in it, so
 /// nothing sent is ever deleted here; and a note finished twice is one card,
-/// made the first time.
+/// mined the first time. Cards not mined while watching aren't in it.
 fn rows(log: &Path) -> Result<Vec<Row>> {
     let conn = Connection::open_with_flags(log, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -369,7 +372,10 @@ fn rows(log: &Path) -> Result<Vec<Row>> {
             .to_string(),
         })
     })?;
-    let mut cards = conn.prepare("SELECT note_id, show_title, episode, MIN(mined_at) FROM cards_mined GROUP BY note_id ORDER BY 4, 1")?;
+    let mut cards = conn.prepare(
+        "SELECT note_id, show_title, episode, MIN(mined_watching_at) FROM cards_mined
+         WHERE mined_watching_at IS NOT NULL GROUP BY note_id ORDER BY 4, 1",
+    )?;
     let cards = cards.query_map([], |r| {
         let note: i64 = r.get(0)?;
         Ok(Row {
@@ -627,7 +633,7 @@ mod tests {
         let (michi, address) = Michi::start();
         let first = watch(&backend, 5, 1_700_000_000_000, 1300.0);
         watch(&backend, 6, 1_700_010_000_000, 1300.0);
-        backend.log.card(14, "Yuru Camp", Some(98444), 5, 1_700_000_100_000).unwrap();
+        backend.log.card(14, "Yuru Camp", Some(98444), 5, 1_700_000_100_000, Some(1_700_000_100_000)).unwrap();
         // Off, as it is until it's turned on: nothing goes, with an address there too.
         look(&backend);
         set(&backend, Some(address.clone()), None).unwrap();
@@ -648,8 +654,8 @@ mod tests {
         assert!(lock(&michi.asked).is_empty());
         // The second sitting goes on, and there's a card: those two, and the first finishing of a note counts.
         backend.log.extend(first + 1, 1_700_011_400_000, 100.0, &[], true).unwrap();
-        backend.log.card(15, "Yuru Camp", Some(98444), 6, 1_700_010_100_000).unwrap();
-        backend.log.card(14, "Yuru Camp", Some(98444), 5, 1_700_020_000_000).unwrap();
+        backend.log.card(15, "Yuru Camp", Some(98444), 6, 1_700_010_100_000, Some(1_700_010_100_000)).unwrap();
+        backend.log.card(14, "Yuru Camp", Some(98444), 5, 1_700_020_000_000, Some(1_700_020_000_000)).unwrap();
         look(&backend);
         assert_eq!(michi.sent(), [2]);
         assert_eq!(lock(&michi.rows)[&format!("episode:{}@1700010000000", first + 1)]["seconds"], 1400.0);
@@ -680,6 +686,57 @@ mod tests {
         set(&backend, None, Some(true)).unwrap();
         assert_eq!(set(&backend, Some(String::new()), None).unwrap()["on"], false);
         assert!(set(&backend, None, Some(true)).is_err() && test(&backend).is_err());
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_cards_mined_while_watching_go_and_with_the_time_they_were_mined() {
+        let (backend, dir) = library("mined");
+        let (michi, address) = Michi::start();
+        let episodes = vec![crate::db::NewEpisode { number: 5, path: "5.mkv".into(), size: 1, duration: 1400.0 }];
+        let id = backend.db.add_show(&crate::db::NewShow { folder: "Show".into(), title: "Yuru Camp".into(), episodes, ..Default::default() }).unwrap();
+        let show = backend.db.show(id).unwrap().unwrap();
+        let (mined, minute, day) = (1_790_000_000_000i64, 60_000, 86_400_000);
+        let job = |note: i64, queued: i64| crate::db::MineJob {
+            id: 1, note_id: note, episode_id: 1, start: 1.0, end: 2.0, sentence: "台詞".into(), state: "pending".into(), detail: String::new(), tries: 0, created_at: queued, updated_at: queued,
+        };
+        // A note made at `made` and queued at `mined`, finished at `finished`, as the card finisher notes it.
+        let finish = |made: i64, tags: &[&str], finished: i64| {
+            let note = crate::anki::Note { id: made, model: "Kiku".into(), fields: Default::default(), tags: tags.iter().map(|t| t.to_string()).collect() };
+            crate::cards::note_finished(&backend, &note, &job(made, mined), &show, 5, finished).unwrap();
+        };
+        let new = mined - 2000;
+        finish(new, &["Telly", "Yuru_Camp"], mined + 5000);
+        // Premined, its tag as Telly writes it and as Anki does when it has the tag Telly.
+        finish(mined - 1000, &["telly::premine"], mined + 6000);
+        finish(mined - 1001, &["Telly::premine"], mined + 7000);
+        // Old notes that got a picture: from days before, and from earlier that day.
+        finish(mined - 3 * day, &["TMW"], mined + 8000);
+        finish(mined - 90 * minute, &[], mined + 9000);
+        // One made elsewhere a moment ago and given the line with M was mined from it.
+        let elsewhere = mined - 10 * minute;
+        finish(elsewhere, &[], mined + 10_000);
+        // Anki was closed for two days.
+        let late = mined - 3000;
+        finish(late, &["Telly"], mined + 2 * day);
+
+        set_up(&backend, &address);
+        look(&backend);
+        assert_eq!(michi.sent(), [3]);
+        {
+            let rows = lock(&michi.rows);
+            for note in [new, elsewhere, late] {
+                assert_eq!(rows[&format!("card:{note}")], json!({ "table": "cards_mined", "note_id": note, "show_title": "Yuru Camp", "episode": 5, "mined_at": mined }));
+            }
+        }
+        // Stats counts every card finished.
+        assert_eq!(backend.log.cards_by_day().unwrap().iter().map(|(_, n)| n).sum::<i64>(), 7);
+        // A mined card that's given another line days later was mined when it was.
+        let note = crate::anki::Note { id: new, model: "Kiku".into(), fields: Default::default(), tags: vec![] };
+        crate::cards::note_finished(&backend, &note, &job(new, mined + 3 * day), &show, 5, mined + 3 * day).unwrap();
+        look(&backend);
+        assert!(michi.sent().is_empty());
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -728,7 +785,7 @@ mod tests {
 
         // The PC has the first one in its log too, and sends it.
         let (pc, pc_dir, _) = device("pc-cards");
-        pc.log.card(1_790_000_000_001, "Yuru Camp", None, 5, now_ms()).unwrap();
+        pc.log.card(1_790_000_000_001, "Yuru Camp", None, 5, now_ms(), Some(now_ms())).unwrap();
         set_up(&pc, &address);
         look(&pc);
         assert_eq!((michi.sent(), cards()), (vec![1], 2));

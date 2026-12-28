@@ -12,7 +12,9 @@
 //!                    time and speed (as Rubi's history.csv keeps a game's lines);
 //!                    the sitting's row has the episode's ID and subtitle file
 //!   cards_mined      each card Telly finished, or on the phone added to
-//!                    AnkiDroid, with the show and episode
+//!                    AnkiDroid, with the show and episode: when it was finished,
+//!                    and when it was mined, if that was while watching (michi.rs
+//!                    sends those alone)
 //!
 //! lines_seen_exstatic is lines_seen as GameSentenceMiner's ExStatic lines
 //! CSV has them (uuid, given_identifier, name, line, time), for its importer.
@@ -101,6 +103,14 @@ CREATE VIEW lines_seen_exstatic AS
          printf('%.6f', s.seen_at / 1000.0) AS time
   FROM lines_seen s JOIN episodes_played p ON p.id = s.session_id;
 UPDATE meta SET value = value || ' lines_seen keeps each line whole, its text too.' WHERE key = 'about';
+", "
+-- When a card was mined, if that was while watching: NULL for a premined one
+-- and for an old note that only got its picture and audio. mined_at is when
+-- Telly finished it, which is later when Anki was closed. Of the cards from
+-- before this was kept, only those on notes made more than a day before are
+-- known not to have been mined then (a note's ID is the millisecond it was made).
+ALTER TABLE cards_mined ADD COLUMN mined_watching_at INTEGER;
+UPDATE cards_mined SET mined_watching_at = mined_at WHERE mined_at - note_id <= 86400000;
 "];
 
 /// A line that played: when, its character count, and the rest of it for lines_seen.
@@ -229,10 +239,11 @@ impl Log {
         Ok(())
     }
 
-    pub fn card(&self, note_id: i64, title: &str, anilist_id: Option<i64>, episode: i64, at: i64) -> Result<()> {
+    /// Notes a card finished at `at`. `mined` is when it was mined, if that was while watching.
+    pub fn card(&self, note_id: i64, title: &str, anilist_id: Option<i64>, episode: i64, at: i64, mined: Option<i64>) -> Result<()> {
         self.conn()?.execute(
-            "INSERT INTO cards_mined (note_id, show_title, anilist_id, episode, mined_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![note_id, title, anilist_id, episode, at],
+            "INSERT INTO cards_mined (note_id, show_title, anilist_id, episode, mined_at, mined_watching_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![note_id, title, anilist_id, episode, at, mined],
         )?;
         self.changed();
         Ok(())
@@ -306,6 +317,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn cards_from_before_keep_their_time_unless_their_note_was_old() {
+        let dir = std::env::temp_dir().join(format!("telly-log-cards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("telly-log.sqlite");
+        let (at, day) = (1_794_400_000_000i64, 86_400_000);
+        let old = crate::db::open_migrated(&path, &MIGRATIONS[..2]).unwrap();
+        for note in [at - 3 * day, at - day - 1, at - day, at - 5000] {
+            old.execute("INSERT INTO cards_mined (note_id, show_title, episode, mined_at) VALUES (?1, 'Show', 4, ?2)", params![note, at]).unwrap();
+        }
+        drop(old);
+        let log = Log::open(&path).unwrap();
+        let kept: Vec<(i64, Option<i64>)> = {
+            let conn = log.conn().unwrap();
+            let mut stmt = conn.prepare("SELECT mined_at, mined_watching_at FROM cards_mined ORDER BY id").unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(kept, [(at, None), (at, None), (at, Some(at)), (at, Some(at))]);
+        // Stats has them all.
+        assert_eq!(log.cards_by_day().unwrap().iter().map(|(_, n)| n).sum::<i64>(), 4);
+        drop(log);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// cargo test --profile measure --lib log::tests::lines_seen_cost -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -374,7 +410,7 @@ mod tests {
         let seen = |at: i64, text: &str, chars: i64| Seen { at, chars, episode_id: 7, line: Some(3), text: text.into(), subtitles: true, ..Default::default() };
         log.extend(id, 2000, 1.0, &[seen(1500, "影分身の術だってばよ", 10), seen(1900, "うん", 2)], true).unwrap();
         log.extend(id, 3000, 1.0, &[], true).unwrap();
-        log.card(99, "NARUTO", Some(20), 4, 2500).unwrap();
+        log.card(99, "NARUTO", Some(20), 4, 2500, Some(2400)).unwrap();
         drop(log);
         // Tidepool opens it read-only, as here.
         let conn = Connection::open_with_flags(dir.join("telly-log.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();

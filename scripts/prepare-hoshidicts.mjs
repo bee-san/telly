@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPOSITORY = "https://github.com/bee-san/hoshidicts.git";
-const COMMIT = "088ac5ded9e4de62a0c3f434f3f72350945459a3";
+const COMMIT = "2b6a697775ee1bb27a5def853f38e98a2e2442cb";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const to = join(root, "src-tauri", "vendor", "hoshidicts");

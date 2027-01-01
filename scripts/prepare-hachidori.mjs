@@ -31,9 +31,9 @@ import zlib from "node:zlib";
 // The release to use. To update: change the version and asset, then put the
 // chrome.zip line from the release's SHA256SUMS.txt in sha256.
 const RELEASE = {
-  version: "0.5.2",
-  url: "https://github.com/bee-san/hachidori/releases/download/0.5.2/hachidori-0.5.2-6cd6124abaa1-chrome.zip",
-  sha256: "e984e263de235529a2b7a94edbb16b5a14cbe073053635729dd5339dfe0a5571",
+  version: "0.7.0",
+  url: "https://github.com/bee-san/hachidori/releases/download/0.7.0/hachidori-0.7.0-5860197e9501-chrome.zip",
+  sha256: "2969b8a053301e7a7ea5d298dba269855ea58d3e0cfe1830bf8ca6894083a4b1",
 };
 
 const root = path.resolve(import.meta.dirname, "..");
